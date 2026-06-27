@@ -100,6 +100,41 @@ python processing/lnc/scripts/lnc_registered_pair.py \
   --output-format float32
 ```
 
+Use the plate-solved pair wrapper when the reference is a wider field than the
+target and Siril registration cannot produce a reliable homography:
+
+```bash
+python processing/lnc/scripts/lnc_platesolved_pair.py \
+  "path/to/wide_plate_solved_reference.fit" \
+  "path/to/narrow_target_to_correct.fit" \
+  "path/to/corrected_output.fit" \
+  --diag-dir "path/to/lnc_plate_diag" \
+  --assume-solved \
+  --save-intermediate-fits \
+  --background-estimator trimmed-median \
+  --output-format float32
+```
+
+This wrapper reads the reference and target WCS, including SIP distortion when
+present, and resamples the wide reference into the target's exact pixel grid
+before invoking `processing/lnc/bin/lnc_registered_pair`. If the target lacks a
+usable WCS and `--assume-solved` is not passed, the wrapper asks Siril to plate
+solve a temporary target copy. The reference is expected to be plate solved
+already, or supplied through `--platesolve-reference`.
+
+The plate-solved diagnostic directory normally contains:
+
+- `reference_reprojected_raw.fits`: wide reference sampled in target geometry,
+  with NaN outside the wide reference footprint.
+- `reference_reprojected_scaled.fits`: the same image divided by the robust
+  global factor `LNCK` so the registered core's local scale stays near one.
+- `reference_reprojected_findstar.fits`: a finite, NaN-filled copy used only for
+  Siril `findstar`.
+- `platesolved_pair_report.json`: WCS, SIP, coverage, scale-factor, command, and
+  timing provenance.
+- the normal registered-core diagnostics such as `scale_map.fits`,
+  `offset_map.fits`, and `local_normalize_report.json`.
+
 Use the group wrapper when the inputs are already organized as a Siril sequence
 and every included frame should be normalized to one reference frame:
 
