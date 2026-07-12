@@ -733,15 +733,17 @@ def write_background_products(
     return metrics
 
 
-def preserve_target_header(output: Path, target: Path, reference: Path, args: argparse.Namespace, geometry: dict[str, object], scale: float, background_scales: dict[str, object]) -> None:
-    with fits.open(output, mode="update", memmap=False) as out_hdul, fits.open(target, memmap=False) as target_hdul:
+def preserve_target_header(output: Path, target_fits: Path, target_source: Path, reference: Path, args: argparse.Namespace, geometry: dict[str, object], scale: float, background_scales: dict[str, object]) -> None:
+    with fits.open(output, mode="update", memmap=False) as out_hdul, fits.open(target_fits, memmap=False) as target_hdul:
         output_header = out_hdul[0].header.copy()
         header = target_hdul[0].header.copy()
         for key in ("SIMPLE", "BITPIX", "NAXIS", "NAXIS1", "NAXIS2", "EXTEND"):
             if key in output_header:
                 header[key] = output_header[key]
-        # Retain C-core format/value-scale provenance while restoring target
-        # science and WCS metadata from the original target header.
+        # Retain C-core format/value-scale provenance while restoring the target
+        # science and WCS/SIP metadata from the plate-solved target FITS (which
+        # carries both the original science cards and the astrometric solution).
+        # target_source is used only for the LNCTARG provenance filename.
         for card in output_header.cards:
             if card.keyword.startswith("LNC"):
                 header[card.keyword] = (card.value, card.comment)
@@ -760,7 +762,7 @@ def preserve_target_header(output: Path, target: Path, reference: Path, args: ar
         header["LNCTGSP"] = (int(native["target_grid_spacing"]), "Target background grid pixels")
         header["LNCTWIN"] = (int(native["target_window_size"]), "Target background window pixels")
         header["LNCREF"] = (reference.name[:68], "Reference source filename")
-        header["LNCTARG"] = (target.name[:68], "Target source filename")
+        header["LNCTARG"] = (target_source.name[:68], "Target source filename")
         header.add_history("Plate-solved SSA-LNC: native target pixels, WCS/SIP mapped background only")
         append_history_chunks(header, "LNC SSA map", compact_json_for_history(geometry))
         out_hdul[0].header = header
@@ -916,7 +918,7 @@ def main(argv: list[str] | None = None) -> int:
             "Render Siril background diagnostics",
             lambda: write_background_products(diag_dir, siril_path=siril, timeout=args.timeout),
         )
-        timer.run("Preserve target science header", lambda: preserve_target_header(output, target_path, reference, args, map_report, global_scale, background_scales))
+        timer.run("Preserve target science header", lambda: preserve_target_header(output, target_path, target, reference, args, map_report, global_scale, background_scales))
         wrapper = {
             "reference": str(reference),
             "target": str(target),
