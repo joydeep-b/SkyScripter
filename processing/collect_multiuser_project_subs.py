@@ -26,7 +26,7 @@ FILTER_ALIAS_MAP = {
     "HALPHA": "H",
     "H-ALPHA": "H",
     "HYDROGENALPHA": "H",
-    "Ha5": "H",
+    "HA5": "H",
     
     "O": "O",
     "OIII": "O",
@@ -347,6 +347,8 @@ def filter_lookup_report_row(
     *,
     source_file: Path,
     raw_filter: str | None,
+    exptime: object,
+    observation_time: object,
     filename_lookup_hint: str,
     filename_lookup_filter: str,
     final_filter: str,
@@ -357,10 +359,26 @@ def filter_lookup_report_row(
     collection_file: Path | None = None,
     collection_status: str = "",
 ) -> dict[str, str]:
+    exposure_seconds = ""
+    if exptime is not None:
+        try:
+            exposure_seconds = f"{float(exptime):.3f}"
+        except (TypeError, ValueError):
+            exposure_seconds = ""
+
+    observation_time_utc = ""
+    observation_unix_seconds = ""
+    if isinstance(observation_time, Time):
+        observation_time_utc = f"{observation_time.utc.isot}Z"
+        observation_unix_seconds = f"{float(observation_time.to_value('unix')):.6f}"
+
     return {
         "source_file": str(source_file),
         "collection_file": str(collection_file or ""),
         "collection_status": collection_status,
+        "sub_exposure_seconds": exposure_seconds,
+        "observation_time_utc": observation_time_utc,
+        "observation_unix_seconds": observation_unix_seconds,
         "image_filter_raw": str(raw_filter or ""),
         "image_filter_canonical": str(canonical_filter_name(raw_filter) or ""),
         "filename_lookup_hint": filename_lookup_hint,
@@ -869,11 +887,11 @@ def read_sub_metadata(
             exptime = float(raw_exptime)
         except (TypeError, ValueError):
             exptime = None
+    parsed_time = parse_date_obs(get_header_value(header, "DATE-OBS"))
 
     moon_key = None
     moon_error = ""
     if moon_filter_enabled:
-        parsed_time = parse_date_obs(get_header_value(header, "DATE-OBS"))
         lat, lon, elev = extract_observer_site(header, cli_site_override)
         if parsed_time is None:
             moon_error = "missing_or_invalid_DATE-OBS"
@@ -885,6 +903,7 @@ def read_sub_metadata(
     return {
         "canonical_filter": canonical_filter_name(raw_filter),
         "exptime": exptime,
+        "observation_time": parsed_time,
         "raw_filter": raw_filter,
         "moon_key": moon_key,
         "moon_error": moon_error,
@@ -963,6 +982,7 @@ def main():
                 "path": source_file,
                 "canonical_filter": metadata["canonical_filter"],
                 "exptime": metadata["exptime"],
+                "observation_time": metadata["observation_time"],
                 "raw_filter": metadata["raw_filter"],
                 "moon_key": moon_key,
                 "moon_error": metadata["moon_error"],
@@ -987,6 +1007,7 @@ def main():
         source_file = record["path"]
         canonical_filter = record["canonical_filter"]
         exptime = record["exptime"]
+        observation_time = record["observation_time"]
         raw_filter = record["raw_filter"]
 
         filename_lookup_hint = ""
@@ -1034,6 +1055,8 @@ def main():
                         filter_lookup_report_row(
                             source_file=source_file,
                             raw_filter=raw_filter,
+                            exptime=exptime,
+                            observation_time=observation_time,
                             filename_lookup_hint=filename_lookup_hint,
                             filename_lookup_filter="",
                             final_filter="",
@@ -1088,6 +1111,8 @@ def main():
                     filter_lookup_report_row(
                         source_file=source_file,
                         raw_filter=raw_filter,
+                        exptime=exptime,
+                        observation_time=observation_time,
                         filename_lookup_hint=filename_lookup_hint,
                         filename_lookup_filter=filename_lookup_filter,
                         final_filter=canonical_filter,
@@ -1124,6 +1149,8 @@ def main():
                     filter_lookup_report_row(
                         source_file=source_file,
                         raw_filter=raw_filter,
+                        exptime=exptime,
+                        observation_time=observation_time,
                         filename_lookup_hint=filename_lookup_hint,
                         filename_lookup_filter=filename_lookup_filter,
                         final_filter=canonical_filter,
@@ -1144,6 +1171,7 @@ def main():
                 "source_file": source_file,
                 "canonical_filter": canonical_filter,
                 "exptime": exptime,
+                "observation_time": observation_time,
                 "raw_filter": raw_filter,
                 "filename_lookup_hint": filename_lookup_hint,
                 "filename_lookup_filter": filename_lookup_filter,
@@ -1221,6 +1249,7 @@ def main():
         canonical_filter = accepted_record["canonical_filter"]
         raw_filter = accepted_record["raw_filter"]
         exptime = accepted_record["exptime"]
+        observation_time = accepted_record["observation_time"]
         filename_lookup_hint = str(accepted_record["filename_lookup_hint"])
         filename_lookup_filter = str(accepted_record["filename_lookup_filter"])
         lookup_status = str(accepted_record["lookup_status"])
@@ -1237,6 +1266,8 @@ def main():
                 filter_lookup_report_row(
                     source_file=source_file,
                     raw_filter=raw_filter if isinstance(raw_filter, str) else None,
+                    exptime=exptime,
+                    observation_time=observation_time,
                     filename_lookup_hint=filename_lookup_hint,
                     filename_lookup_filter=filename_lookup_filter,
                     final_filter="",
@@ -1263,6 +1294,8 @@ def main():
             filter_lookup_report_row(
                 source_file=source_file,
                 raw_filter=raw_filter if isinstance(raw_filter, str) else None,
+                exptime=exptime,
+                observation_time=observation_time,
                 filename_lookup_hint=filename_lookup_hint,
                 filename_lookup_filter=filename_lookup_filter,
                 final_filter=canonical_filter,

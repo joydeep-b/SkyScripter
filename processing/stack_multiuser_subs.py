@@ -2,13 +2,36 @@
 
 import argparse
 import json
+import logging
 import os
 import re
 import shutil
-import subprocess
 import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
+
+if __package__ is None or __package__ == "":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from processing.multiuser_lnc_common import (
+    add_verbosity_args,
+    configure_logging,
+    find_siril_path,
+    log_done,
+    log_running,
+    log_step,
+    log_summary,
+    render_progress,
+    run_siril_script,
+    summarize_exception,
+    verbosity_from_args,
+    write_failure_log,
+)
+
+LOGGER = logging.getLogger("multiuser_stack")
 
 DEFAULT_REPORT = Path("/scratch/joydeepb/astro_temp/M_40/.moonless_subs/filter_lookup_report.json")
 DEFAULT_SCRIPT_DIR = Path(__file__).resolve().parent / "subprocess_scripts"
@@ -92,36 +115,23 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Print planned operations without running Siril.",
     )
-    return parser.parse_args()
-
-
-def find_siril_path(explicit_path: Path | None) -> str:
-    if explicit_path is not None:
-        if explicit_path.exists():
-            return str(explicit_path)
-        raise FileNotFoundError(f"Siril path does not exist: {explicit_path}")
-
-    if sys.platform == "darwin":
-        mac_path = Path("/Applications/Siril.app/Contents/MacOS/Siril")
-        if mac_path.exists():
-            return str(mac_path)
-
-    linux_candidates = [
-        Path("/home/joydeepb/Siril-1.2.1-x86_64.AppImage"),
-        Path("/home/joydeepb/Siril-1.2.5-x86_64.AppImage"),
-    ]
-    for candidate in linux_candidates:
-        if candidate.exists():
-            return str(candidate)
-
-    for command_name in ("siril-cli", "siril"):
-        resolved = shutil.which(command_name)
-        if resolved:
-            return resolved
-
-    raise FileNotFoundError(
-        "Could not find Siril executable. Use --siril-path to specify it explicitly."
+    parser.add_argument(
+        "--group-workers",
+        type=int,
+        default=1,
+        help="Maximum number of groups processed concurrently (default: 1).",
     )
+    parser.add_argument(
+        "--total-threads",
+        type=int,
+        default=None,
+        help=(
+            "Total Siril CPU-thread budget shared across concurrent groups. "
+            "Required when --group-workers is greater than 1."
+        ),
+    )
+    add_verbosity_args(parser)
+    return parser.parse_args()
 
 
 def safe_name(value: str) -> str:
@@ -129,6 +139,30 @@ def safe_name(value: str) -> str:
     value = re.sub(r"[^A-Za-z0-9._-]+", "_", value)
     value = value.strip("._")
     return value or "unknown"
+
+
+def threads_per_group(
+    total_threads: int,
+    group_workers: int,
+) -> int:
+    return max(1, (total_threads + group_workers - 1) // group_workers)
+
+
+def configure_siril_threads(script_text: str, thread_count: int) -> str:
+    setcpu_pattern = re.compile(r"(?im)^[ \t]*setcpu[ \t]+\d+[ \t]*$")
+    replacement = f"setcpu {thread_count}"
+    if setcpu_pattern.search(script_text):
+        return setcpu_pattern.sub(replacement, script_text, count=1)
+
+    requires_match = re.search(r"(?im)^[ \t]*requires[^\n]*(?:\n|$)", script_text)
+    if requires_match:
+        return (
+            script_text[: requires_match.end()]
+            + replacement
+            + "\n"
+            + script_text[requires_match.end() :]
+        )
+    return replacement + "\n" + script_text
 
 
 def canonical_filter_folder(value: str) -> str | None:
@@ -160,11 +194,18 @@ def extract_user_and_equipment(
     return user_name, top_folder
 
 
+def moon_rejected(row: dict) -> bool:
+    """True if the collector marked this report row as not collected due to moon filtering."""
+    moon_status = str(row.get("moon_status") or "").strip()
+    return moon_status == "filtered_out" or moon_status.startswith("metric_error")
+
+
 def parse_report(report_path: Path) -> tuple[dict[tuple[str, str, str], list[Path]], dict[str, int]]:
     stats = {
         "total_rows": 0,
         "eligible_rows": 0,
         "skipped_missing_source": 0,
+        "skipped_moon_filtered": 0,
         "skipped_outside_input_dir": 0,
     }
     groups: dict[tuple[str, str, str], list[Path]] = {}
@@ -189,17 +230,24 @@ def parse_report(report_path: Path) -> tuple[dict[tuple[str, str, str], list[Pat
         if not isinstance(row, dict):
             continue
 
+        if moon_rejected(row):
+            stats["skipped_moon_filtered"] += 1
+            continue
+
         final_filter = str(row.get("final_filter") or "").strip().upper()
         source_file_text = str(row.get("source_file") or "").strip()
 
         if final_filter not in VALID_FILTERS:
+            LOGGER.debug("skip row: invalid/absent filter %r (%s)", final_filter, source_file_text)
             continue
         if not source_file_text:
+            LOGGER.debug("skip row: missing source_file")
             continue
 
         source_file = Path(source_file_text).expanduser()
         if not source_file.exists():
             stats["skipped_missing_source"] += 1
+            LOGGER.debug("skip row: source missing %s", source_file)
             continue
 
         try:
@@ -210,77 +258,13 @@ def parse_report(report_path: Path) -> tuple[dict[tuple[str, str, str], list[Pat
             )
         except ValueError:
             stats["skipped_outside_input_dir"] += 1
+            LOGGER.debug("skip row: outside input_dir %s", source_file)
             continue
         key = (user_name, equipment_name, final_filter)
         groups.setdefault(key, []).append(source_file)
         stats["eligible_rows"] += 1
 
     return groups, stats
-
-
-def write_log(
-    log_path: Path,
-    context: str,
-    command: list[str],
-    script_text: str,
-    result: subprocess.CompletedProcess[str],
-) -> None:
-    with log_path.open("a", encoding="utf-8") as handle:
-        handle.write("=" * 80 + "\n")
-        handle.write(f"timestamp: {datetime.now().isoformat(timespec='seconds')}\n")
-        handle.write(f"context: {context}\n")
-        handle.write(f"command: {' '.join(command)}\n")
-        handle.write("-" * 80 + "\n")
-        handle.write("script:\n")
-        handle.write(script_text)
-        if not script_text.endswith("\n"):
-            handle.write("\n")
-        handle.write("-" * 80 + "\n")
-        handle.write("stdout:\n")
-        handle.write(result.stdout)
-        if not result.stdout.endswith("\n"):
-            handle.write("\n")
-        handle.write("-" * 80 + "\n")
-        handle.write("stderr:\n")
-        handle.write(result.stderr)
-        if not result.stderr.endswith("\n"):
-            handle.write("\n")
-
-
-def write_failure_log(log_path: Path, context: str, exc: Exception) -> None:
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    with log_path.open("a", encoding="utf-8") as handle:
-        handle.write("=" * 80 + "\n")
-        handle.write(f"timestamp: {datetime.now().isoformat(timespec='seconds')}\n")
-        handle.write(f"context: {context}\n")
-        handle.write("failure:\n")
-        handle.write(f"{type(exc).__name__}: {exc}\n")
-
-
-def summarize_exception(exc: Exception) -> str:
-    for line in str(exc).splitlines():
-        line = line.strip()
-        if line:
-            return line
-    return type(exc).__name__
-
-
-def run_siril_script(
-    siril_path: str,
-    working_dir: Path,
-    script_text: str,
-    log_path: Path,
-    context: str,
-) -> None:
-    command = [siril_path, "-d", str(working_dir), "-s", "-"]
-    result = subprocess.run(command, input=script_text, text=True, capture_output=True)
-    write_log(log_path, context, command, script_text, result)
-    if result.returncode != 0:
-        raise RuntimeError(
-            f"Siril failed for {context} with exit code {result.returncode}\n"
-            f"stdout:\n{result.stdout}\n"
-            f"stderr:\n{result.stderr}"
-        )
 
 
 def find_stack_output(working_dir: Path) -> Path:
@@ -302,20 +286,7 @@ def cleanup_work_dir_after_success(
     try:
         shutil.rmtree(working_dir)
     except OSError as exc:
-        message = (
-            f"WARNING: could not delete successful work dir for {context} "
-            f"at {working_dir}: {exc}"
-        )
-        print(message, file=sys.stderr)
-        try:
-            with log_path.open("a", encoding="utf-8") as handle:
-                handle.write("-" * 80 + "\n")
-                handle.write(f"{message}\n")
-        except OSError as log_exc:
-            print(
-                f"WARNING: could not append cleanup warning to {log_path}: {log_exc}",
-                file=sys.stderr,
-            )
+        LOGGER.warning("Could not delete work dir for %s at %s: %s", context, working_dir, exc)
 
 
 def prepare_work_files(
@@ -350,10 +321,9 @@ def stack_group(
     destination = masters_dir / f"master_{filter_name}.fit"
 
     if dry_run:
-        print(
-            f"[DRY-RUN] {user_name} / {equipment_name} / {filter_name}: "
-            f"{len(files)} frame(s) -> {destination}"
-        )
+        # The caller already emits a "▸ label (N frames)" line; keep the path
+        # detail to the run-log file only.
+        LOGGER.debug("[DRY-RUN] would write %s", destination)
         return destination
 
     masters_dir.mkdir(parents=True, exist_ok=True)
@@ -413,7 +383,7 @@ def rebuild_all_users_index(output_root: Path, dry_run: bool) -> int:
     for filter_name in filter_names:
         filter_dir = all_users_root / filter_name
         if dry_run:
-            print(f"[DRY-RUN] ensure directory: {filter_dir}")
+            LOGGER.debug("[DRY-RUN] ensure directory: %s", filter_dir)
         else:
             filter_dir.mkdir(parents=True, exist_ok=True)
 
@@ -421,7 +391,7 @@ def rebuild_all_users_index(output_root: Path, dry_run: bool) -> int:
             for existing in filter_dir.iterdir():
                 if existing.is_symlink():
                     if dry_run:
-                        print(f"[DRY-RUN] remove stale link: {existing}")
+                        LOGGER.debug("[DRY-RUN] remove stale link: %s", existing)
                     else:
                         existing.unlink()
 
@@ -441,7 +411,7 @@ def rebuild_all_users_index(output_root: Path, dry_run: bool) -> int:
                 link_path = filter_dir / link_name
                 link_target = os.path.relpath(master_path, link_path.parent)
                 if dry_run:
-                    print(f"[DRY-RUN] link {link_path} -> {link_target}")
+                    LOGGER.debug("[DRY-RUN] link %s -> %s", link_path, link_target)
                 else:
                     link_path.symlink_to(link_target)
                 link_count += 1
@@ -449,46 +419,86 @@ def rebuild_all_users_index(output_root: Path, dry_run: bool) -> int:
     return link_count
 
 
+def group_label(user_name: str, equipment_name: str, filter_name: str) -> str:
+    """Compact, path-free label for the console (keeps lines from wrapping)."""
+    return f"{user_name}/{equipment_name}/{filter_name}"
+
+
 def main() -> None:
     args = parse_args()
     report_path = args.report.expanduser().resolve()
-
-    if not report_path.exists():
-        print(f"Error: report file does not exist: {report_path}", file=sys.stderr)
-        sys.exit(1)
-
-    if args.min_frames < 1:
-        print("Error: --min-frames must be at least 1", file=sys.stderr)
-        sys.exit(1)
-
     output_root = (
         args.output_root.expanduser().resolve()
         if args.output_root is not None
         else (report_path.parent / "per_user_stacks").resolve()
     )
+    configure_logging(output_root, verbosity=verbosity_from_args(args), logger_name=LOGGER.name)
+
+    if not report_path.exists():
+        LOGGER.error("Report file does not exist: %s", report_path)
+        sys.exit(1)
+    if args.min_frames < 1:
+        LOGGER.error("--min-frames must be at least 1")
+        sys.exit(1)
+    if args.group_workers < 1:
+        LOGGER.error("--group-workers must be at least 1")
+        sys.exit(1)
+    if args.total_threads is not None and args.total_threads < 1:
+        LOGGER.error("--total-threads must be at least 1")
+        sys.exit(1)
+    if args.group_workers > 1 and args.total_threads is None:
+        LOGGER.error("--total-threads is required when --group-workers is greater than 1")
+        sys.exit(1)
+
     stack_script_path = (
         args.bkg_stack_script if args.bkg else args.stack_script
     ).expanduser().resolve()
     if not stack_script_path.exists():
-        print(f"Error: stack script does not exist: {stack_script_path}", file=sys.stderr)
+        LOGGER.error("Stack script does not exist: %s", stack_script_path)
         sys.exit(1)
     script_text = stack_script_path.read_text(encoding="utf-8")
+    siril_threads_per_group = None
+    if args.total_threads is not None:
+        siril_threads_per_group = threads_per_group(
+            args.total_threads,
+            args.group_workers,
+        )
+        script_text = configure_siril_threads(script_text, siril_threads_per_group)
 
     groups, stats = parse_report(report_path)
     sorted_keys = sorted(groups.keys(), key=sort_group_key)
 
-    print(f"Report: {report_path}")
-    print(f"Output root: {output_root}")
-    print(f"Stack script: {stack_script_path}")
-    print(f"Rows scanned: {stats['total_rows']}")
-    print(f"Eligible rows (valid filter + existing file under input_dir): {stats['eligible_rows']}")
-    print(f"Groups discovered: {len(sorted_keys)}")
+    # Compact console summary; full paths and thread math go to the run-log file.
+    log_step(
+        LOGGER,
+        f"{report_path.name}: {stats['total_rows']} rows → "
+        f"{stats['eligible_rows']} eligible → {len(sorted_keys)} groups",
+    )
+    if siril_threads_per_group is not None:
+        log_step(
+            LOGGER,
+            f"siril {siril_threads_per_group} threads/group · {args.group_workers} worker(s)",
+        )
+        LOGGER.debug(
+            "Total Siril threads: %s; per group: %s; max allocated: %s",
+            args.total_threads,
+            siril_threads_per_group,
+            siril_threads_per_group * args.group_workers,
+        )
+    else:
+        log_step(
+            LOGGER,
+            f"siril threads unchanged · {args.group_workers} worker(s)",
+        )
+    LOGGER.debug("Report: %s", report_path)
+    LOGGER.debug("Output root: %s", output_root)
+    LOGGER.debug("Stack script: %s", stack_script_path)
 
     siril_path = None
     if not args.dry_run:
         output_root.mkdir(parents=True, exist_ok=True)
         siril_path = find_siril_path(args.siril_path)
-        print(f"Siril: {siril_path}")
+        LOGGER.debug("Siril: %s", siril_path)
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
@@ -497,15 +507,14 @@ def main() -> None:
     successful_stacks = 0
     all_users_links_created = 0
     failed_jobs: list[dict[str, str]] = []
+    pending_jobs: list[tuple[str, str, str, list[Path], Path]] = []
 
     for user_name, equipment_name, filter_name in sorted_keys:
         files = groups[(user_name, equipment_name, filter_name)]
+        label = group_label(user_name, equipment_name, filter_name)
         if len(files) < args.min_frames:
             skipped_small_groups += 1
-            print(
-                f"Skipping {user_name} / {equipment_name} / {filter_name}: "
-                f"only {len(files)} frame(s), min={args.min_frames}"
-            )
+            log_step(LOGGER, f"skip {label}: {len(files)} frame(s) < min {args.min_frames}")
             continue
 
         destination = destination_for_group(
@@ -516,16 +525,9 @@ def main() -> None:
         )
         if destination.exists():
             skipped_existing += 1
-            print(
-                f"Skipping {user_name:30s} / {equipment_name:30s} / {filter_name}: "
-                f"master exists at {destination}"
-            )
+            LOGGER.debug("skip %s: master exists at %s", label, destination)
             continue
 
-        print(
-            f"Stacking {user_name:30s} / {equipment_name:30s} / {filter_name} "
-            f"with {len(files):4d} frame(s)..."
-        )
         job_log_path = stack_log_path(
             output_root,
             user_name,
@@ -533,8 +535,26 @@ def main() -> None:
             filter_name,
             timestamp,
         )
+        pending_jobs.append(
+            (user_name, equipment_name, filter_name, files, job_log_path)
+        )
+
+    total_jobs = len(pending_jobs)
+    completed = 0
+    run_started = time.monotonic()
+    active_labels: set[str] = set()
+    active_lock = threading.Lock()
+
+    def run_pending_group(
+        job: tuple[str, str, str, list[Path], Path],
+    ) -> Path:
+        user_name, equipment_name, filter_name, files, job_log_path = job
+        label = group_label(user_name, equipment_name, filter_name)
+        with active_lock:
+            active_labels.add(label)
+        log_running(LOGGER, f"{label} ({len(files)} frames)")
         try:
-            destination = stack_group(
+            return stack_group(
                 user_name=user_name,
                 equipment_name=equipment_name,
                 filter_name=filter_name,
@@ -545,52 +565,73 @@ def main() -> None:
                 log_path=job_log_path,
                 dry_run=args.dry_run,
             )
-            successful_stacks += 1
-            if not args.dry_run:
-                print(f"  -> wrote {destination} (log: {job_log_path})")
-        except Exception as exc:
-            if not args.dry_run:
-                write_failure_log(
-                    job_log_path,
-                    f"user={user_name} equipment={equipment_name} filter={filter_name}",
-                    exc,
+        finally:
+            with active_lock:
+                active_labels.discard(label)
+
+    max_workers = min(args.group_workers, max(1, len(pending_jobs)))
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        future_jobs = {
+            executor.submit(run_pending_group, job): job
+            for job in pending_jobs
+        }
+        for future in as_completed(future_jobs):
+            user_name, equipment_name, filter_name, _, job_log_path = future_jobs[future]
+            label = group_label(user_name, equipment_name, filter_name)
+            try:
+                destination = future.result()
+                successful_stacks += 1
+                if not args.dry_run:
+                    LOGGER.debug("wrote %s (log: %s)", destination, job_log_path)
+            except Exception as exc:
+                if not args.dry_run:
+                    write_failure_log(
+                        job_log_path,
+                        f"user={user_name} equipment={equipment_name} filter={filter_name}",
+                        exc,
+                    )
+                failed_jobs.append(
+                    {
+                        "user": user_name,
+                        "equipment": equipment_name,
+                        "filter": filter_name,
+                        "error": summarize_exception(exc),
+                        "log_path": str(job_log_path),
+                    }
                 )
-            failed_jobs.append(
-                {
-                    "user": user_name,
-                    "equipment": equipment_name,
-                    "filter": filter_name,
-                    "error": summarize_exception(exc),
-                    "log_path": str(job_log_path),
-                }
-            )
-            print(
-                f"ERROR: {user_name} / {equipment_name} / {filter_name} failed; "
-                f"log: {job_log_path}",
-                file=sys.stderr,
-            )
+                LOGGER.error("%s failed: %s", label, summarize_exception(exc))
+                LOGGER.debug("failure log: %s", job_log_path)
+            completed += 1
+            with active_lock:
+                snapshot = sorted(active_labels)
+            log_done(LOGGER, render_progress(completed, total_jobs, snapshot, run_started))
 
     all_users_links_created = rebuild_all_users_index(output_root, args.dry_run)
 
-    print("\nSummary:")
-    print(f"  Groups discovered: {len(sorted_keys)}")
-    print(f"  Skipped (< min-frames): {skipped_small_groups}")
-    print(f"  Skipped (master exists): {skipped_existing}")
-    print(f"  Missing-source rows skipped: {stats['skipped_missing_source']}")
-    print(f"  Outside-input_dir rows skipped: {stats['skipped_outside_input_dir']}")
-    print(f"  Successful stacks: {successful_stacks}")
-    print(f"  all_users links created: {all_users_links_created}")
-    print(f"  Failed stacks: {len(failed_jobs)}")
+    log_summary(
+        LOGGER,
+        f"Summary: {successful_stacks} stacked · "
+        f"{skipped_existing} skipped (exists) · "
+        f"{skipped_small_groups} skipped (<{args.min_frames}) · "
+        f"{len(failed_jobs)} failed",
+    )
+    log_step(
+        LOGGER,
+        f"rows: {stats['skipped_missing_source']} missing-source, "
+        f"{stats['skipped_outside_input_dir']} outside-input_dir; "
+        f"{all_users_links_created} all_users links",
+    )
     if failed_jobs:
-        print("  Failed jobs:")
         for failed_job in failed_jobs:
-            print(
-                f"    {failed_job['user']} / {failed_job['equipment']} / "
-                f"{failed_job['filter']}: "
-                f"{failed_job['error']} (log: {failed_job['log_path']})"
+            LOGGER.error(
+                "  %s/%s/%s: %s (log: %s)",
+                failed_job["user"],
+                failed_job["equipment"],
+                failed_job["filter"],
+                failed_job["error"],
+                failed_job["log_path"],
             )
         sys.exit(1)
-    print("  Failed jobs: none")
 
 
 if __name__ == "__main__":

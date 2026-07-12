@@ -6,11 +6,15 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import multiprocessing as mp
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -21,8 +25,15 @@ from astropy.io import fits
 if __package__ is None or __package__ == "":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from lnc_registered_pair import find_siril_path, parse_star_list, run_siril
-from lnc_star_scale import FINDSTAR_MODES, StarScaleOptions, estimate_star_scale, run_lnc_findstar
+from lnc_registered_pair import find_siril_path, parse_siril_findstar_report, parse_star_list, run_siril
+from lnc_star_scale import (
+    FINDSTAR_MODES,
+    LNC_TUNED_FINDSTAR_COMMAND,
+    StarScaleOptions,
+    estimate_star_scale_worker,
+    initialize_star_scale_worker,
+    run_lnc_findstar,
+)
 
 
 LNC_DIR = Path(__file__).resolve().parents[1]
@@ -30,6 +41,31 @@ LNC_GROUP_BINARY = LNC_DIR / "bin" / "lnc_group_subs"
 FITS_SUFFIXES = (".fit", ".fits", ".fts")
 LOGGER = logging.getLogger(__name__)
 PHOTOMETRIC_MODELS = ("local-linear", "star-scale-additive")
+DEFAULT_STAR_SCALE_WORKERS = max(1, min(96, max(1, (os.cpu_count() or 1) - 16)))
+STAR_SCALE_MP_CONTEXT = mp.get_context("forkserver" if "forkserver" in mp.get_all_start_methods() else "spawn")
+
+
+@contextmanager
+def optional_semaphore(semaphore: Any | None):
+    if semaphore is None:
+        yield
+        return
+    semaphore.acquire()
+    try:
+        yield
+    finally:
+        semaphore.release()
+
+
+@contextmanager
+def timed_stage(timings: dict[str, float], name: str):
+    started = time.perf_counter()
+    try:
+        yield
+    finally:
+        elapsed = time.perf_counter() - started
+        timings[name] = timings.get(name, 0.0) + elapsed
+        LOGGER.info("TIMING %s %.2fs", name, elapsed)
 
 
 @dataclass
@@ -104,6 +140,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--star-scale-min-r2", type=float, default=0.90)
     parser.add_argument("--star-scale-clip-sigma", type=float, default=2.5)
     parser.add_argument("--star-scale-saturation-threshold", type=float, default=65535.0)
+    parser.add_argument("--star-scale-workers", type=int, default=DEFAULT_STAR_SCALE_WORKERS)
+    parser.add_argument(
+        "--prepare-only",
+        action="store_true",
+        help="Write the group manifest and reports without running the C correction.",
+    )
     parser.add_argument("--timeout", type=float, default=600.0)
     return parser.parse_args()
 
@@ -343,6 +385,128 @@ def output_path_for(output_dir: Path, source: Path) -> Path:
     return output_dir / f"lnc_{source.stem}.fits"
 
 
+def seqfindstar_candidates(sequence: SequenceInfo, frame: SequenceFrame) -> list[Path]:
+    work_dir = sequence.path.parent
+    widths = [sequence.fixed_len, 5, 4, 0]
+    bases = [sequence.name, sequence.name.rstrip("_"), frame.path.stem.rstrip("0123456789")]
+    names: list[str] = []
+    for base in bases:
+        if not base:
+            continue
+        for width in widths:
+            index_text = f"{frame.index:0{width}d}" if width > 0 else str(frame.index)
+            names.extend(
+                [
+                    f"{base}{index_text}.lst",
+                    f"{base}_{index_text}.lst",
+                ]
+            )
+    names.append(f"{frame.path.stem}.lst")
+    candidates: list[Path] = []
+    seen: set[str] = set()
+    for name in names:
+        if name in seen:
+            continue
+        seen.add(name)
+        candidates.append(work_dir / name)
+        candidates.append(work_dir / "cache" / name)
+    return candidates
+
+
+def run_lnc_seqfindstar(
+    sequence: SequenceInfo,
+    *,
+    siril_path: str,
+    timeout: float,
+    mode: str,
+) -> dict[str, Any]:
+    if mode == "auto":
+        mode = "siril-default"
+    if mode not in FINDSTAR_MODES:
+        raise ValueError(f"Unknown findstar mode: {mode}")
+    command_line = LNC_TUNED_FINDSTAR_COMMAND if mode == "lnc-tuned" else None
+    setfindstar_block = f"{command_line}\n" if command_line is not None else ""
+    script = f"""requires 1.2.0
+{setfindstar_block}seqfindstar {sequence.name}
+"""
+    result = run_siril(
+        siril_path,
+        sequence.path.parent,
+        script,
+        context=f"seqfindstar {sequence.name} ({mode})",
+        timeout=timeout,
+    )
+    report: dict[str, Any] = dict(parse_siril_findstar_report(f"{result.stdout}\n{result.stderr}"))
+    report["findstar_mode"] = mode
+    report["setfindstar_command"] = command_line
+    report["source"] = "seqfindstar"
+    return report
+
+
+def collect_seqfindstar_catalogs(
+    sequence: SequenceInfo,
+    *,
+    star_dir: Path,
+    reference_index: int,
+) -> tuple[dict[int, list[object]], dict[int, dict[str, Any]], dict[int, str]]:
+    catalogs: dict[int, list[object]] = {}
+    reports: dict[int, dict[str, Any]] = {}
+    missing: dict[int, str] = {}
+    frames = [frame for frame in sequence.frames if frame.included and has_usable_homography(frame)]
+    for frame in frames:
+        source = next((candidate for candidate in seqfindstar_candidates(sequence, frame) if candidate.exists() and candidate.stat().st_size > 0), None)
+        if source is None:
+            missing[frame.index] = "missing_seqfindstar_list"
+            continue
+        destination_name = (
+            f"stars_{frame.index:05d}_reference.lst"
+            if frame.index == reference_index
+            else f"stars_{frame.index:05d}.lst"
+        )
+        destination = star_dir / destination_name
+        if source.resolve() != destination.resolve():
+            shutil.copy2(source, destination)
+        try:
+            stars = parse_star_list(destination)
+        except Exception as exc:
+            missing[frame.index] = f"parse_failed: {type(exc).__name__}: {exc}"
+            continue
+        catalogs[frame.index] = stars
+        reports[frame.index] = {
+            "source": "seqfindstar",
+            "star_list": str(destination),
+            "original_star_list": str(source),
+            "stars": len(stars),
+        }
+    return catalogs, reports, missing
+
+
+def fallback_findstar_catalog(
+    frame: SequenceFrame,
+    *,
+    star_dir: Path,
+    reference_index: int,
+    siril_path: str,
+    timeout: float,
+    mode: str,
+) -> tuple[list[object], dict[str, Any]]:
+    star_list = (
+        star_dir / f"stars_{frame.index:05d}_reference.lst"
+        if frame.index == reference_index
+        else star_dir / f"stars_{frame.index:05d}.lst"
+    )
+    report = run_lnc_findstar(
+        frame.path,
+        star_list,
+        siril_path,
+        timeout,
+        mode=mode,
+    )
+    report["source"] = "findstar_fallback"
+    report["star_list"] = str(star_list)
+    return parse_star_list(star_list), report
+
+
 def estimate_group_star_scales(
     sequence: SequenceInfo,
     *,
@@ -352,7 +516,11 @@ def estimate_group_star_scales(
     timeout: float,
     findstar_mode: str,
     options: StarScaleOptions,
+    workers: int = DEFAULT_STAR_SCALE_WORKERS,
+    siril_semaphore: Any | None = None,
 ) -> tuple[dict[int, dict[str, Any]], dict[int, dict[str, Any]], dict[str, Any]]:
+    started = time.perf_counter()
+    timings: dict[str, float] = {}
     included = [frame for frame in sequence.frames if frame.included and has_usable_homography(frame)]
     reference = next(frame for frame in included if frame.index == reference_index)
     targets = [frame for frame in included if frame.index != reference_index]
@@ -362,55 +530,143 @@ def estimate_group_star_scales(
     if findstar_mode == "auto":
         findstar_mode = "siril-default"
 
-    findstar_reports: dict[str, Any] = {"mode": findstar_mode, "frames": {}}
-    reference_list = star_dir / f"stars_{reference.index:05d}_reference.lst"
-    findstar_reports["frames"][str(reference.index)] = run_lnc_findstar(
-        reference.path,
-        reference_list,
-        siril_path,
-        timeout,
-        mode=findstar_mode,
-    )
-    reference_stars = parse_star_list(reference_list)
+    findstar_reports: dict[str, Any] = {"mode": findstar_mode, "frames": {}, "source": "seqfindstar"}
+    catalogs: dict[int, list[object]] = {}
+    seq_missing: dict[int, str] = {}
+    try:
+        with timed_stage(timings, "seqfindstar"):
+            with optional_semaphore(siril_semaphore):
+                findstar_reports["seqfindstar"] = run_lnc_seqfindstar(
+                    sequence,
+                    siril_path=siril_path,
+                    timeout=timeout,
+                    mode=findstar_mode,
+                )
+        catalogs, seq_reports, seq_missing = collect_seqfindstar_catalogs(
+            sequence,
+            star_dir=star_dir,
+            reference_index=reference_index,
+        )
+        for index, report in seq_reports.items():
+            findstar_reports["frames"][str(index)] = report
+    except Exception as exc:
+        findstar_reports["seqfindstar"] = {
+            "source": "seqfindstar",
+            "status": "failed",
+            "message": f"{type(exc).__name__}: {exc}",
+        }
+        seq_missing = {frame.index: "seqfindstar_failed" for frame in included}
+
+    if seq_missing:
+        LOGGER.info("Falling back to per-frame findstar for %s frame(s)", len(seq_missing))
+    for frame in included:
+        if frame.index in catalogs:
+            continue
+        try:
+            with timed_stage(timings, "findstar_fallback"):
+                with optional_semaphore(siril_semaphore):
+                    stars, report = fallback_findstar_catalog(
+                        frame,
+                        star_dir=star_dir,
+                        reference_index=reference_index,
+                        siril_path=siril_path,
+                        timeout=timeout,
+                        mode=findstar_mode,
+                    )
+            catalogs[frame.index] = stars
+            report["fallback_reason"] = seq_missing.get(frame.index)
+            findstar_reports["frames"][str(frame.index)] = report
+        except Exception as exc:
+            findstar_reports["frames"][str(frame.index)] = {
+                "source": "findstar_fallback",
+                "status": "failed",
+                "message": f"{type(exc).__name__}: {exc}",
+                "fallback_reason": seq_missing.get(frame.index),
+            }
+
+    reference_stars = catalogs.get(reference.index)
+    if reference_stars is None:
+        raise RuntimeError(f"Could not build reference star catalog for sequence index {reference.index}")
 
     scale_reports: dict[int, dict[str, Any]] = {}
     failures: dict[int, dict[str, Any]] = {}
+
+    jobs: list[dict[str, Any]] = []
     for target in targets:
-        target_list = star_dir / f"stars_{target.index:05d}.lst"
-        try:
-            findstar_reports["frames"][str(target.index)] = run_lnc_findstar(
-                target.path,
-                target_list,
-                siril_path,
-                timeout,
-                mode=findstar_mode,
-            )
-            target_stars = parse_star_list(target_list)
-            report = estimate_star_scale(
-                reference_fits=reference.path,
-                target_fits=target.path,
-                reference_stars=reference_stars,
-                target_stars=target_stars,
-                target_to_reference_h=target_to_reference_siril_homography(reference, target),
-                options=options,
-            )
-            report["sequence_index"] = target.index
-            report["reference_sequence_index"] = reference.index
-            if report.get("ok"):
-                scale_reports[target.index] = report
-            else:
-                failures[target.index] = {
-                    "sequence_index": target.index,
-                    "status": "star_scale_failed",
-                    "message": report.get("message") or "star-scale estimation failed",
-                    "star_scale_report": report,
-                }
-        except Exception as exc:
+        target_stars = catalogs.get(target.index)
+        if target_stars is None:
             failures[target.index] = {
                 "sequence_index": target.index,
                 "status": "star_scale_exception",
-                "message": f"{type(exc).__name__}: {exc}",
+                "message": "missing target star catalog",
             }
+            continue
+        jobs.append(
+            {
+                "sequence_index": target.index,
+                "target_fits": str(target.path),
+                "target_stars": target_stars,
+                "target_to_reference_h": target_to_reference_siril_homography(reference, target),
+            }
+        )
+
+    worker_count = max(1, min(int(workers), len(jobs) or 1))
+    LOGGER.info("Estimating star scales with %s process worker(s)", worker_count)
+    results: list[tuple[int, dict[str, Any] | None, dict[str, Any] | None]] = []
+    if jobs:
+        with timed_stage(timings, "star_scale_fit"):
+            with ProcessPoolExecutor(
+                max_workers=worker_count,
+                mp_context=STAR_SCALE_MP_CONTEXT,
+                initializer=initialize_star_scale_worker,
+                initargs=(str(reference.path), reference_stars, options),
+            ) as pool:
+                future_to_index = {
+                    pool.submit(estimate_star_scale_worker, job): int(job["sequence_index"])
+                    for job in jobs
+                }
+                for future in as_completed(future_to_index):
+                    target_index = future_to_index[future]
+                    try:
+                        result_index, report = future.result()
+                        report["sequence_index"] = result_index
+                        report["reference_sequence_index"] = reference.index
+                        if report.get("ok"):
+                            results.append((result_index, report, None))
+                        else:
+                            results.append(
+                                (
+                                    result_index,
+                                    None,
+                                    {
+                                        "sequence_index": result_index,
+                                        "status": "star_scale_failed",
+                                        "message": report.get("message") or "star-scale estimation failed",
+                                        "star_scale_report": report,
+                                    },
+                                )
+                            )
+                    except Exception as exc:
+                        results.append(
+                            (
+                                target_index,
+                                None,
+                                {
+                                    "sequence_index": target_index,
+                                    "status": "star_scale_exception",
+                                    "message": f"{type(exc).__name__}: {exc}",
+                                },
+                            )
+                        )
+
+    for target_index, scale_report, failure in results:
+        if scale_report is not None:
+            scale_reports[target_index] = scale_report
+        if failure is not None:
+            failures[target_index] = failure
+    timings["total"] = time.perf_counter() - started
+    findstar_reports["timings"] = timings
+    findstar_reports["catalog_count"] = len(catalogs)
     return scale_reports, failures, findstar_reports
 
 
@@ -552,9 +808,13 @@ def run_group_sequence_lnc(
     star_scale_min_r2: float = 0.90,
     star_scale_clip_sigma: float = 2.5,
     star_scale_saturation_threshold: float | None = 65535.0,
+    star_scale_workers: int = DEFAULT_STAR_SCALE_WORKERS,
+    siril_semaphore: Any | None = None,
+    run_correction: bool = True,
     timeout: float = 600.0,
 ) -> dict[str, Any]:
     started = time.perf_counter()
+    stage_timings: dict[str, float] = {}
     if background_estimator not in {"trimmed-mean", "trimmed-median", "sample-median"}:
         raise ValueError(f"Unsupported background estimator: {background_estimator}")
     if photometric_model not in PHOTOMETRIC_MODELS:
@@ -564,7 +824,9 @@ def run_group_sequence_lnc(
     output_dir = (output_dir or sequence_dir).expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    binary = ensure_binary((binary or LNC_GROUP_BINARY).expanduser().resolve(), rebuild=rebuild)
+    binary = (binary or LNC_GROUP_BINARY).expanduser().resolve()
+    if run_correction:
+        binary = ensure_binary(binary, rebuild=rebuild)
     resolved_siril_path = find_siril_path(siril_path)
 
     LOGGER.info("Siril binary: %s", resolved_siril_path)
@@ -578,7 +840,8 @@ def run_group_sequence_lnc(
     LOGGER.info("Photometric model: %s", photometric_model)
 
     LOGGER.info("Parsing sequence")
-    initial_sequence = parse_sequence(sequence_dir, sequence_name)
+    with timed_stage(stage_timings, "parse_initial_sequence"):
+        initial_sequence = parse_sequence(sequence_dir, sequence_name)
     LOGGER.info("Number of frames: %s", len(initial_sequence.frames))
 
     LOGGER.info("Choosing reference")
@@ -587,8 +850,11 @@ def run_group_sequence_lnc(
     LOGGER.info("Reference source: %s", reference_source)
 
     LOGGER.info("Running registration")
-    run_registration(initial_sequence, preferred_reference_index, resolved_siril_path, timeout)
-    sequence = parse_sequence(sequence_dir, sequence_name)
+    with timed_stage(stage_timings, "registration"):
+        with optional_semaphore(siril_semaphore):
+            run_registration(initial_sequence, preferred_reference_index, resolved_siril_path, timeout)
+    with timed_stage(stage_timings, "parse_registered_sequence"):
+        sequence = parse_sequence(sequence_dir, sequence_name)
     reference_index, reference_source = choose_lnc_reference(sequence, preferred_reference_index)
     LOGGER.info("LNC reference index: %s", reference_index)
     LOGGER.info("LNC reference source: %s", reference_source)
@@ -624,50 +890,61 @@ def run_group_sequence_lnc(
             min_r_squared=star_scale_min_r2,
         )
         LOGGER.info("Estimating matched-star scales for group targets")
-        star_scale_reports, star_scale_failures, findstar_reports = estimate_group_star_scales(
-            sequence,
-            reference_index=reference_index,
-            output_dir=output_dir,
-            siril_path=resolved_siril_path,
-            timeout=timeout,
-            findstar_mode=findstar_mode,
-            options=star_scale_options,
-        )
+        with timed_stage(stage_timings, "star_scale"):
+            star_scale_reports, star_scale_failures, findstar_reports = estimate_group_star_scales(
+                sequence,
+                reference_index=reference_index,
+                output_dir=output_dir,
+                siril_path=resolved_siril_path,
+                timeout=timeout,
+                findstar_mode=findstar_mode,
+                options=star_scale_options,
+                workers=star_scale_workers,
+                siril_semaphore=siril_semaphore,
+            )
         LOGGER.info(
             "Star-scale target support: %s success, %s failed",
             len(star_scale_reports),
             len(star_scale_failures),
         )
-    manifest, skipped = build_manifest(
-        sequence,
-        reference_index=reference_index,
-        reference_source=reference_source,
-        output_dir=output_dir,
-        params=lnc_params(params_args),
-        target_star_scales=star_scale_reports,
-        star_scale_failures=star_scale_failures,
-    )
+    with timed_stage(stage_timings, "build_manifest"):
+        manifest, skipped = build_manifest(
+            sequence,
+            reference_index=reference_index,
+            reference_source=reference_source,
+            output_dir=output_dir,
+            params=lnc_params(params_args),
+            target_star_scales=star_scale_reports,
+            star_scale_failures=star_scale_failures,
+        )
 
     manifest_path = output_dir / "lnc_group_manifest.json"
-    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    with timed_stage(stage_timings, "write_manifest"):
+        manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
-    LOGGER.info("Running LNC group")
-    env = os.environ.copy()
-    env["LNC_WRITE_DIAGNOSTICS"] = "1" if diagnostics else "0"
-    subprocess.run(
-        [
-            str(binary),
-            "--lnc-threads",
-            str(lnc_threads),
-            "--lnc-workers",
-            str(lnc_workers),
-            str(manifest_path),
-        ],
-        check=True,
-        env=env,
-    )
+    if run_correction:
+        LOGGER.info("Running LNC group")
+        env = os.environ.copy()
+        env["LNC_WRITE_DIAGNOSTICS"] = "1" if diagnostics else "0"
+        with timed_stage(stage_timings, "c_group_correction"):
+            subprocess.run(
+                [
+                    str(binary),
+                    "--lnc-threads",
+                    str(lnc_threads),
+                    "--lnc-workers",
+                    str(lnc_workers),
+                    str(manifest_path),
+                ],
+                check=True,
+                env=env,
+            )
 
-    header_validation = validate_lnc_science_headers(manifest)
+        with timed_stage(stage_timings, "header_validation"):
+            header_validation = validate_lnc_science_headers(manifest)
+    else:
+        LOGGER.info("Prepared LNC group manifest without running correction")
+        header_validation = {"checked_count": 0, "deferred": True}
 
     LOGGER.info("Writing wrapper summary")
     wrapper_summary = {
@@ -685,7 +962,10 @@ def run_group_sequence_lnc(
         "star_scale_reports": star_scale_reports,
         "star_scale_failures": star_scale_failures,
         "findstar_reports": findstar_reports,
+        "star_scale_workers": star_scale_workers,
         "header_validation": header_validation,
+        "correction_deferred": not run_correction,
+        "stage_timings": stage_timings,
         "elapsed_seconds": time.perf_counter() - started,
     }
     (output_dir / "lnc_group_sequence_report.json").write_text(
@@ -736,6 +1016,8 @@ def main() -> int:
         star_scale_min_r2=args.star_scale_min_r2,
         star_scale_clip_sigma=args.star_scale_clip_sigma,
         star_scale_saturation_threshold=args.star_scale_saturation_threshold,
+        star_scale_workers=args.star_scale_workers,
+        run_correction=not args.prepare_only,
         timeout=args.timeout,
     )
     return 0

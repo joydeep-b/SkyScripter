@@ -342,6 +342,99 @@ def test_lnc_star_scale_robust_fit_uses_target_over_reference_convention():
     assert 5 not in [i + 1 for i, kept in enumerate(fit.kept_mask) if kept]
 
 
+def test_lnc_star_scale_nearest_neighbor_distances_match_legacy_scan():
+    module = load_star_scale_module()
+    stars = [
+        SimpleNamespace(x=0.0, y=0.0),
+        SimpleNamespace(x=3.0, y=4.0),
+        SimpleNamespace(x=10.0, y=0.0),
+        SimpleNamespace(x=10.0, y=6.0),
+    ]
+
+    distances = module.nearest_neighbor_distances(stars)
+
+    assert distances.tolist() == pytest.approx(
+        [module.closest_distance_to_other_star(stars, index) for index in range(len(stars))]
+    )
+
+
+def test_group_seqfindstar_candidates_include_siril_default_names(tmp_path: Path):
+    module = load_group_module()
+    frame = module.SequenceFrame(12, True, tmp_path / "pp_light_00012.fit", 64, 64, [1, 0, 0, 0, 1, 0, 0, 0, 1])
+    sequence = module.SequenceInfo(
+        path=tmp_path / "pp_light_.seq",
+        name="pp_light_",
+        start_index=1,
+        fixed_len=5,
+        reference_index=1,
+        frames=[frame],
+    )
+
+    names = [path.name for path in module.seqfindstar_candidates(sequence, frame)]
+    candidate_paths = module.seqfindstar_candidates(sequence, frame)
+
+    assert "pp_light_00012.lst" in names
+    assert "pp_light__00012.lst" in names
+    assert "pp_light_12.lst" in names
+    assert tmp_path / "cache" / "pp_light_00012.lst" in candidate_paths
+
+
+def test_lnc_star_scale_precomputed_path_matches_single_target(tmp_path: Path):
+    module = load_star_scale_module()
+    height = 64
+    width = 64
+    ref = np.full((height, width), 100.0, dtype=np.float32)
+    target = np.full((height, width), 100.0, dtype=np.float32)
+    stars = []
+    for index, (x, y_siril) in enumerate([(12, 12), (22, 18), (35, 16), (14, 42), (44, 40)], start=1):
+        y_array = height - 1 - y_siril
+        flux = 1000.0 + 100.0 * index
+        ref[y_array, x] += flux
+        target[y_array, x] += 1.2 * flux
+        stars.append(SimpleNamespace(x=float(x), y=float(y_siril), fwhm=1.0))
+    ref_path = tmp_path / "ref.fit"
+    target_path = tmp_path / "target.fit"
+    fits.writeto(ref_path, ref, overwrite=True)
+    fits.writeto(target_path, target, overwrite=True)
+    options = module.StarScaleOptions(
+        aperture_radius=1.5,
+        annulus_inner_radius=2.5,
+        annulus_outer_radius=4.0,
+        saturation_threshold=None,
+        min_snr=0.0,
+        min_fit_stars=3,
+        min_r_squared=0.0,
+    )
+
+    single = module.estimate_star_scale(
+        reference_fits=ref_path,
+        target_fits=target_path,
+        reference_stars=stars,
+        target_stars=stars,
+        target_to_reference_h=np.eye(3),
+        options=options,
+    )
+    ref_data = module.read_fits_data(ref_path)
+    target_data = module.read_fits_data(target_path)
+    precomputed = module.estimate_star_scale_from_data(
+        reference_data=ref_data,
+        target_data=target_data,
+        reference_stars=stars,
+        target_stars=stars,
+        target_to_reference_h=np.eye(3),
+        options=options,
+        reference_photometry=module.measure_catalog_photometry(ref_data, stars, options=options),
+        target_photometry=module.measure_catalog_photometry(target_data, stars, options=options),
+        reference_neighbor_distances=module.nearest_neighbor_distances(stars),
+        target_neighbor_distances=module.nearest_neighbor_distances(stars),
+    )
+
+    assert single["ok"]
+    assert precomputed["ok"]
+    assert precomputed["scale_b_over_a"] == pytest.approx(single["scale_b_over_a"])
+    assert precomputed["target_to_reference_scale"] == pytest.approx(single["target_to_reference_scale"])
+
+
 def test_ssa_lnc_c_core_uses_constant_global_scale_and_local_offset_gradient(tmp_path: Path):
     subprocess.run(["make", "-C", str(LNC_DIR), "bin/lnc_unregistered_pair"], check=True)
 

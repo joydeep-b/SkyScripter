@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import logging
 import math
@@ -25,6 +26,204 @@ from astropy.io import fits
 # Re-export stack grouping constants for tests and callers
 VALID_FILTERS = {"L", "R", "G", "B", "H", "S", "O"}
 LOGGER = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Shared logging infrastructure
+#
+# Two formatters share one logger tree:
+#   * ConsoleFormatter - compact, scannable progress view for stdout. Renders
+#     "HH:MM:SS <glyph> <message>" with no level word, no logger name, and no
+#     long paths (callers use short labels / short_path()).
+#   * FileFormatter - full detail for the run-log file (ISO timestamp, level
+#     name, logger name); absolute paths belong here.
+# A custom SUMMARY level (25) sits between INFO and WARNING so the final summary
+# always reaches the console, even under -q.
+# ---------------------------------------------------------------------------
+SUMMARY = 25
+logging.addLevelName(SUMMARY, "SUMMARY")
+
+# Glyphs indicate status without spending width on level words.
+GLYPH_RUNNING = "▸"  # ▸ a group/stage started
+GLYPH_DONE = "✓"     # ✓ a group/stage completed
+GLYPH_STEP = "·"     # · generic info / step
+GLYPH_DEBUG = "∙"    # ∙ verbose sub-stage detail
+GLYPH_WARNING = "⚠"  # ⚠ warning
+GLYPH_ERROR = "✗"    # ✗ error
+
+_LEVEL_GLYPHS = {
+    logging.DEBUG: GLYPH_DEBUG,
+    logging.INFO: GLYPH_STEP,
+    SUMMARY: GLYPH_DONE,
+    logging.WARNING: GLYPH_WARNING,
+    logging.ERROR: GLYPH_ERROR,
+    logging.CRITICAL: GLYPH_ERROR,
+}
+
+
+class ConsoleFormatter(logging.Formatter):
+    """Compact stdout formatter: `HH:MM:SS <glyph> <message>`."""
+
+    def __init__(self) -> None:
+        super().__init__(fmt="%(message)s", datefmt="%H:%M:%S")
+
+    def format(self, record: logging.LogRecord) -> str:
+        glyph = getattr(record, "glyph", None) or _LEVEL_GLYPHS.get(
+            record.levelno, GLYPH_STEP
+        )
+        timestamp = self.formatTime(record, self.datefmt)
+        message = record.getMessage()
+        if record.exc_info:
+            message = f"{message}\n{self.formatException(record.exc_info)}"
+        return f"{timestamp} {glyph} {message}"
+
+
+def _file_formatter() -> logging.Formatter:
+    return logging.Formatter(
+        fmt="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        datefmt="%Y-%m-%dT%H:%M:%S",
+    )
+
+
+def configure_logging(
+    output_root: Path,
+    *,
+    verbosity: int = 0,
+    logger_name: str | None = None,
+) -> Path:
+    """Attach a compact stdout handler and a full-detail file handler.
+
+    The file handler always records at DEBUG (full detail + absolute paths),
+    independent of console verbosity. The stdout handler level follows
+    ``verbosity``: -1 (-q) -> SUMMARY only, 0 (default) -> INFO, 1+ (-v) -> DEBUG.
+    Returns the run-log file path.
+    """
+    log_dir = output_root / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / f"run_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
+
+    root_logger = logging.getLogger()
+    for handler in root_logger.handlers[:]:
+        root_logger.removeHandler(handler)
+        handler.close()
+    root_logger.setLevel(logging.DEBUG)
+
+    if verbosity <= -1:
+        console_level = SUMMARY
+    elif verbosity == 0:
+        console_level = logging.INFO
+    else:
+        console_level = logging.DEBUG
+
+    stdout_handler = logging.StreamHandler(sys.stdout)
+    stdout_handler.setFormatter(ConsoleFormatter())
+    stdout_handler.setLevel(console_level)
+
+    file_handler = logging.FileHandler(log_path, encoding="utf-8")
+    file_handler.setFormatter(_file_formatter())
+    file_handler.setLevel(logging.DEBUG)
+
+    root_logger.addHandler(stdout_handler)
+    root_logger.addHandler(file_handler)
+
+    logger = logging.getLogger(logger_name) if logger_name else LOGGER
+    logger.debug("Writing run log to %s", log_path)
+    return log_path
+
+
+def add_verbosity_args(parser: argparse.ArgumentParser) -> None:
+    """Register mutually-exclusive -v/--verbose and -q/--quiet flags."""
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Show verbose (DEBUG) console output.",
+    )
+    group.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        help="Show only the summary plus warnings and errors.",
+    )
+
+
+def verbosity_from_args(args: argparse.Namespace) -> int:
+    """Map parsed -v/-q flags to a verbosity int (-1, 0, or 1)."""
+    if getattr(args, "verbose", False):
+        return 1
+    if getattr(args, "quiet", False):
+        return -1
+    return 0
+
+
+def log_running(logger: logging.Logger, message: str) -> None:
+    logger.info(message, extra={"glyph": GLYPH_RUNNING})
+
+
+def log_done(logger: logging.Logger, message: str) -> None:
+    logger.info(message, extra={"glyph": GLYPH_DONE})
+
+
+def log_step(logger: logging.Logger, message: str) -> None:
+    logger.info(message, extra={"glyph": GLYPH_STEP})
+
+
+def log_summary(logger: logging.Logger, message: str) -> None:
+    logger.log(SUMMARY, message)
+
+
+def short_path(path: Path | str, parts: int = 2) -> str:
+    """Return the trailing ``parts`` path components, for console readability.
+
+    Full/absolute paths belong in the run-log file, not the console; use this
+    for the rare case a path must appear on the compact stdout stream.
+    """
+    p = Path(path)
+    tail = p.parts[-parts:] if len(p.parts) > parts else p.parts
+    return os.path.join(*tail) if tail else str(p)
+
+
+def format_active_set(labels, cap: int = 3) -> str:
+    """Render the currently-running group labels, capped so lines never wrap."""
+    labels = list(labels)
+    if not labels:
+        return "-"
+    if len(labels) <= cap:
+        return ", ".join(labels)
+    shown = ", ".join(labels[:cap])
+    return f"{shown} +{len(labels) - cap} more"
+
+
+def format_eta(seconds: float) -> str:
+    seconds = int(max(0.0, seconds))
+    hours, remainder = divmod(seconds, 3600)
+    minutes, secs = divmod(remainder, 60)
+    if hours:
+        return f"{hours}h{minutes:02d}m"
+    if minutes:
+        return f"{minutes}m{secs:02d}s"
+    return f"{secs}s"
+
+
+def render_progress(
+    completed: int,
+    total: int,
+    active_labels,
+    started_monotonic: float,
+) -> str:
+    """Build the one-line progress view: done / running / left + ETA.
+
+    Answers, in order: what's complete, what's running now, what's pending and
+    how much longer. Kept short and path-free so the console line never wraps.
+    """
+    elapsed = time.monotonic() - started_monotonic
+    avg = elapsed / completed if completed else 0.0
+    left = max(0, total - completed)
+    eta = avg * left
+    return (
+        f"{completed}/{total} done · run: {format_active_set(active_labels)} · "
+        f"{left} left · ETA {format_eta(eta)}"
+    )
 FILTER_ORDER = {"L": 0, "R": 1, "G": 2, "B": 3, "H": 4, "S": 5, "O": 6}
 DEFAULT_SEQUENCE_NAME = "pp_light"
 # Siril's `convert` normalizes output frames to com.pref.ext (default ".fit"),
@@ -152,7 +351,7 @@ def run_siril_script(
     if not re.search(r"(?im)^\s*exit\s*$", script_text):
         script_text += "exit\n"
     command = [siril_path, "-d", str(working_dir), "-s", "-"]
-    LOGGER.info("START Siril: %s", context)
+    LOGGER.debug("START Siril: %s", context)
     start = time.monotonic()
     process = subprocess.Popen(
         command,
@@ -182,7 +381,7 @@ def run_siril_script(
             f"stderr:\n{result.stderr}"
         )
     elapsed = time.monotonic() - start
-    LOGGER.info("DONE Siril (%.0fs): %s", elapsed, context)
+    LOGGER.debug("DONE Siril (%.0fs): %s", elapsed, context)
     return result
 
 
@@ -298,6 +497,12 @@ def sequence_input_path(row: dict[str, Any]) -> Path:
     raise ValueError("row has no usable sequence input path")
 
 
+def moon_rejected(row: dict[str, Any]) -> bool:
+    """True if the collector marked this report row as not collected due to moon filtering."""
+    moon_status = str(row.get("moon_status") or "").strip()
+    return moon_status == "filtered_out" or moon_status.startswith("metric_error")
+
+
 @dataclass
 class GroupRow:
     user: str
@@ -347,6 +552,8 @@ class PreparedGroup:
                 status=str(group_summary.get("status") or ""),
                 state=str(group_summary.get("state") or ""),
                 error=str(group_summary.get("error") or ""),
+                photometric_model=str(group_summary.get("photometric_model") or ""),
+                findstar_mode=str(group_summary.get("findstar_mode") or ""),
             )
             for row in rows
         ]
@@ -358,6 +565,8 @@ def row_to_manifest_record(
     status: str = "",
     state: str = "",
     error: str = "",
+    photometric_model: str = "",
+    findstar_mode: str = "",
 ) -> dict[str, Any]:
     return {
         "user": row.user,
@@ -384,6 +593,8 @@ def row_to_manifest_record(
         "transform_validation_status": row.transform_validation_status,
         "status": status,
         "state": state,
+        "photometric_model": photometric_model,
+        "findstar_mode": findstar_mode,
         "error": error,
     }
 
@@ -403,11 +614,15 @@ def parse_report_rows(
         "eligible_rows": 0,
         "skipped_missing_source": 0,
         "skipped_outside_input_dir": 0,
+        "skipped_moon_filtered": 0,
     }
 
     for row in report.get("rows", []):
         stats["total_rows"] += 1
         if not isinstance(row, dict):
+            continue
+        if moon_rejected(row):
+            stats["skipped_moon_filtered"] += 1
             continue
         final_filter = str(row.get("final_filter") or "").strip().upper()
         source_file_text = str(row.get("source_file") or "").strip()
@@ -897,7 +1112,7 @@ def run_lnc_group_normalize(
         for target in targets
         if isinstance(target, dict) and target.get("corrected_sequence_file")
     ]
-    LOGGER.info("START LNC group: %s", manifest_path)
+    LOGGER.debug("START LNC group: %s", manifest_path)
     start = time.monotonic()
     start_wall = time.time()
     process = subprocess.Popen(
@@ -928,7 +1143,7 @@ def run_lnc_group_normalize(
             f"lnc_group_subs failed:\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
         )
     elapsed = time.monotonic() - start
-    LOGGER.info("DONE LNC group (%.0fs): %s", elapsed, manifest_path)
+    LOGGER.debug("DONE LNC group (%.0fs): %s", elapsed, manifest_path)
     summary_path = Path(str(manifest.get("output_summary") or ""))
     if summary_path.exists():
         return json.loads(summary_path.read_text(encoding="utf-8"))
@@ -944,15 +1159,15 @@ def plan_all_groups(
     drop_max_fraction: float,
     materialize: bool = True,
 ) -> tuple[list[PreparedGroup], list[dict[str, Any]], dict[str, int]]:
-    LOGGER.info("Parsing")
+    LOGGER.debug("Parsing report and measurements")
     raw_groups, stats = parse_report_rows(report_path, measurements_path)
-    LOGGER.info("Parsed report rows")
+    LOGGER.debug("Parsed report rows")
     prepared_groups: list[PreparedGroup] = []
     skipped: list[dict[str, Any]] = []
 
     for key in sorted(raw_groups.keys(), key=sort_group_key):
         rows = raw_groups[key]
-        LOGGER.info("PLANNING GROUP: %s", key)
+        LOGGER.debug("PLANNING GROUP: %s", key)
         kept, dropped, drop_summary = apply_drop_policy(
             rows,
             min_frames=min_frames,

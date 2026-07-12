@@ -14,6 +14,7 @@ typedef struct {
   const char *value_scale;
   const char *background_estimator;
   const char *photometric_model;
+  const char *geometry;
   const char *reference_path;
   const char *target_path;
   const char *report_path;

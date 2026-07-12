@@ -5,10 +5,15 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
 import numpy as np
 from astropy.io import fits
+
+try:
+    from scipy.spatial import cKDTree
+except Exception:  # pragma: no cover - scipy is expected but keep a safe fallback.
+    cKDTree = None
 
 from lnc_registered_pair import parse_siril_findstar_report, run_siril, siril_quote
 
@@ -96,6 +101,13 @@ class RobustRatioFit:
         }
 
 
+_WORKER_REFERENCE_DATA: np.ndarray | None = None
+_WORKER_REFERENCE_STARS: list[object] | None = None
+_WORKER_REFERENCE_PHOTOMETRY: list[PhotometryResult] | None = None
+_WORKER_REFERENCE_NEIGHBORS: np.ndarray | None = None
+_WORKER_OPTIONS: StarScaleOptions | None = None
+
+
 def run_lnc_findstar(
     source: Path,
     star_list: Path,
@@ -151,6 +163,12 @@ def read_fits_data(path: Path) -> np.ndarray:
     return data
 
 
+def catalog_points(stars: list[object]) -> np.ndarray:
+    if not stars:
+        return np.empty((0, 2), dtype=np.float64)
+    return np.array([star_xy(star) for star in stars], dtype=np.float64)
+
+
 def apply_homography(matrix: np.ndarray, points: np.ndarray) -> np.ndarray:
     points = np.asarray(points, dtype=np.float64)
     homog = np.column_stack([points[:, 0], points[:, 1], np.ones(len(points))])
@@ -180,6 +198,23 @@ def median_star_fwhm(stars: list[object], fallback: float = 3.0) -> float:
     if not values:
         return fallback
     return float(np.median(np.asarray(values, dtype=np.float64)))
+
+
+def nearest_neighbor_distances(stars: list[object]) -> np.ndarray:
+    points = catalog_points(stars)
+    count = len(points)
+    if count <= 1:
+        return np.full(count, math.inf, dtype=np.float64)
+    if cKDTree is not None:
+        distances, _ = cKDTree(points).query(points, k=2)
+        return np.asarray(distances[:, 1], dtype=np.float64)
+    result = np.full(count, math.inf, dtype=np.float64)
+    for index, point in enumerate(points):
+        deltas = points - point
+        distances = np.sqrt(np.sum(deltas * deltas, axis=1))
+        distances[index] = math.inf
+        result[index] = float(np.min(distances))
+    return result
 
 
 def resolve_radii(
@@ -259,6 +294,32 @@ def measure_aperture_flux(
     return PhotometryResult(flux=flux, background=background, peak=peak, snr=float(snr), flags=())
 
 
+def measure_catalog_photometry(
+    data: np.ndarray,
+    stars: list[object],
+    *,
+    options: StarScaleOptions,
+    fallback_fwhm: float | None = None,
+) -> list[PhotometryResult]:
+    height, _ = data.shape
+    resolved_fallback = fallback_fwhm if fallback_fwhm is not None else median_star_fwhm(stars)
+    results: list[PhotometryResult] = []
+    for star in stars:
+        fwhm = finite_float(getattr(star, "fwhm", None))
+        radii = resolve_radii(fwhm=fwhm, fallback_fwhm=resolved_fallback, options=options)
+        x, siril_y = star_xy(star)
+        results.append(
+            measure_aperture_flux(
+                data,
+                x=x,
+                y=siril_to_array_y(siril_y, height),
+                radii=radii,
+                saturation_threshold=options.saturation_threshold,
+            )
+        )
+    return results
+
+
 def closest_distance_to_other_star(stars: list[object], index: int) -> float:
     if len(stars) <= 1:
         return math.inf
@@ -275,25 +336,50 @@ def closest_distance_to_other_star(stars: list[object], index: int) -> float:
 def match_star_centers(
     reference_stars: list[object],
     target_stars: list[object],
-    target_to_reference_h: np.ndarray,
+    target_to_reference_h: np.ndarray | None = None,
     *,
     match_radius: float,
+    target_to_reference_mapper: Callable[[np.ndarray], np.ndarray] | None = None,
 ) -> list[StarMatch]:
+    """Match native Siril catalogs after mapping target coordinates to reference.
+
+    ``target_to_reference_h`` remains the compatibility API for homography based
+    callers.  Plate-solved callers pass ``target_to_reference_mapper`` operating
+    on Siril-coordinate ``(x, y)`` points instead.
+    """
     if not reference_stars or not target_stars:
         return []
-    reference_points = np.array([star_xy(star) for star in reference_stars], dtype=np.float64)
-    target_points = np.array([star_xy(star) for star in target_stars], dtype=np.float64)
-    transformed = apply_homography(target_to_reference_h, target_points)
+    if (target_to_reference_h is None) == (target_to_reference_mapper is None):
+        raise ValueError("Provide exactly one target-to-reference coordinate mapping")
+    reference_points = catalog_points(reference_stars)
+    target_points = catalog_points(target_stars)
+    transformed = (
+        target_to_reference_mapper(target_points)
+        if target_to_reference_mapper is not None
+        else apply_homography(np.asarray(target_to_reference_h, dtype=np.float64), target_points)
+    )
+    transformed = np.asarray(transformed, dtype=np.float64)
+    if transformed.shape != target_points.shape:
+        raise ValueError("Target-to-reference mapper must return an Nx2 coordinate array")
     candidates: list[tuple[float, int, int]] = []
-    for target_index, point in enumerate(transformed):
-        if not np.isfinite(point).all():
-            continue
-        deltas = reference_points - point
-        distances = np.sqrt(np.sum(deltas * deltas, axis=1))
-        reference_index = int(np.argmin(distances))
-        distance = float(distances[reference_index])
-        if distance <= match_radius:
-            candidates.append((distance, reference_index, target_index))
+    finite = np.isfinite(transformed).all(axis=1)
+    if cKDTree is not None and len(reference_points):
+        target_indices = np.flatnonzero(finite)
+        if len(target_indices):
+            distances, reference_indices = cKDTree(reference_points).query(transformed[target_indices], k=1)
+            for target_index, distance, reference_index in zip(target_indices, distances, reference_indices, strict=False):
+                if float(distance) <= match_radius:
+                    candidates.append((float(distance), int(reference_index), int(target_index)))
+    else:
+        for target_index, point in enumerate(transformed):
+            if not finite[target_index]:
+                continue
+            deltas = reference_points - point
+            distances = np.sqrt(np.sum(deltas * deltas, axis=1))
+            reference_index = int(np.argmin(distances))
+            distance = float(distances[reference_index])
+            if distance <= match_radius:
+                candidates.append((distance, reference_index, target_index))
 
     matches: list[StarMatch] = []
     used_reference: set[int] = set()
@@ -385,22 +471,39 @@ def robust_ratio_fit(
     return RobustRatioFit(True, scale, ratio_mad, log_sigma, n_initial, used, n_initial - used, kept, None)
 
 
-def estimate_star_scale(
+def estimate_star_scale_from_data(
     *,
-    reference_fits: Path,
-    target_fits: Path,
+    reference_data: np.ndarray,
+    target_data: np.ndarray,
     reference_stars: list[object],
     target_stars: list[object],
-    target_to_reference_h: np.ndarray,
+    target_to_reference_h: np.ndarray | None = None,
     options: StarScaleOptions,
+    target_to_reference_mapper: Callable[[np.ndarray], np.ndarray] | None = None,
+    reference_photometry: list[PhotometryResult] | None = None,
+    target_photometry: list[PhotometryResult] | None = None,
+    reference_neighbor_distances: np.ndarray | None = None,
+    target_neighbor_distances: np.ndarray | None = None,
 ) -> dict[str, object]:
-    data_a = read_fits_data(reference_fits)
-    data_b = read_fits_data(target_fits)
-    height_a, _ = data_a.shape
-    height_b, _ = data_b.shape
-    matches = match_star_centers(reference_stars, target_stars, target_to_reference_h, match_radius=options.match_radius)
+    data_a = reference_data
+    data_b = target_data
+    matches = match_star_centers(
+        reference_stars,
+        target_stars,
+        target_to_reference_h,
+        match_radius=options.match_radius,
+        target_to_reference_mapper=target_to_reference_mapper,
+    )
     fallback_fwhm_a = median_star_fwhm(reference_stars)
     fallback_fwhm_b = median_star_fwhm(target_stars)
+    if reference_photometry is None:
+        reference_photometry = measure_catalog_photometry(data_a, reference_stars, options=options, fallback_fwhm=fallback_fwhm_a)
+    if target_photometry is None:
+        target_photometry = measure_catalog_photometry(data_b, target_stars, options=options, fallback_fwhm=fallback_fwhm_b)
+    if reference_neighbor_distances is None:
+        reference_neighbor_distances = nearest_neighbor_distances(reference_stars)
+    if target_neighbor_distances is None:
+        target_neighbor_distances = nearest_neighbor_distances(target_stars)
 
     rows: list[dict[str, object]] = []
     fit_flux_a: list[float] = []
@@ -409,28 +512,14 @@ def estimate_star_scale(
     for match_id, match in enumerate(matches, start=1):
         fwhm_a = match.fwhm_a if match.fwhm_a is not None else fallback_fwhm_a
         fwhm_b = match.fwhm_b if match.fwhm_b is not None else fallback_fwhm_b
-        radii_a = resolve_radii(fwhm=fwhm_a, fallback_fwhm=fallback_fwhm_a, options=options)
-        radii_b = resolve_radii(fwhm=fwhm_b, fallback_fwhm=fallback_fwhm_b, options=options)
-        phot_a = measure_aperture_flux(
-            data_a,
-            x=match.x_a,
-            y=siril_to_array_y(match.y_a, height_a),
-            radii=radii_a,
-            saturation_threshold=options.saturation_threshold,
-        )
-        phot_b = measure_aperture_flux(
-            data_b,
-            x=match.x_b,
-            y=siril_to_array_y(match.y_b, height_b),
-            radii=radii_b,
-            saturation_threshold=options.saturation_threshold,
-        )
+        phot_a = reference_photometry[match.reference_index]
+        phot_b = target_photometry[match.target_index]
         flags = [f"a_{flag}" for flag in phot_a.flags] + [f"b_{flag}" for flag in phot_b.flags]
         isolation_radius_a = options.isolation_radius or options.isolation_radius_factor * fwhm_a
         isolation_radius_b = options.isolation_radius or options.isolation_radius_factor * fwhm_b
-        if closest_distance_to_other_star(reference_stars, match.reference_index) < isolation_radius_a:
+        if float(reference_neighbor_distances[match.reference_index]) < isolation_radius_a:
             flags.append("a_close_neighbor")
-        if closest_distance_to_other_star(target_stars, match.target_index) < isolation_radius_b:
+        if float(target_neighbor_distances[match.target_index]) < isolation_radius_b:
             flags.append("b_close_neighbor")
         for label, phot in (("a", phot_a), ("b", phot_b)):
             if phot.flux is None:
@@ -448,8 +537,20 @@ def estimate_star_scale(
         rows.append(
             {
                 "match_id": match_id,
+                "reference_index": match.reference_index,
+                "target_index": match.target_index,
+                "reference_x_siril": match.x_a,
+                "reference_y_siril": match.y_a,
+                "target_x_siril": match.x_b,
+                "target_y_siril": match.y_b,
+                "mapped_reference_x_siril": match.x_b_registered,
+                "mapped_reference_y_siril": match.y_b_registered,
                 "flux_a": phot_a.flux,
                 "flux_b": phot_b.flux,
+                "reference_snr": phot_a.snr,
+                "target_snr": phot_b.snr,
+                "reference_fwhm": fwhm_a,
+                "target_fwhm": fwhm_b,
                 "flags": flags,
                 "distance_px": match.distance_px,
             }
@@ -502,6 +603,7 @@ def estimate_star_scale(
         "used_stars": fit.n_used if fit.ok else 0,
         "rejected_stars": len(rows) - (fit.n_used if fit.ok else 0),
         "rejection_counts": dict(sorted(rejection_counts.items())),
+        "matches": rows,
         "robust_fit": report,
         "options": {
             "match_radius": options.match_radius,
@@ -511,3 +613,98 @@ def estimate_star_scale(
             "min_r_squared": options.min_r_squared,
         },
     }
+
+
+def estimate_star_scale(
+    *,
+    reference_fits: Path,
+    target_fits: Path,
+    reference_stars: list[object],
+    target_stars: list[object],
+    target_to_reference_h: np.ndarray | None = None,
+    options: StarScaleOptions,
+    target_to_reference_mapper: Callable[[np.ndarray], np.ndarray] | None = None,
+) -> dict[str, object]:
+    data_a = read_fits_data(reference_fits)
+    data_b = read_fits_data(target_fits)
+    return estimate_star_scale_from_data(
+        reference_data=data_a,
+        target_data=data_b,
+        reference_stars=reference_stars,
+        target_stars=target_stars,
+        target_to_reference_h=target_to_reference_h,
+        options=options,
+        target_to_reference_mapper=target_to_reference_mapper,
+    )
+
+
+def initialize_star_scale_worker(
+    reference_fits: str,
+    reference_stars: list[object],
+    options: StarScaleOptions,
+) -> None:
+    global _WORKER_REFERENCE_DATA
+    global _WORKER_REFERENCE_STARS
+    global _WORKER_REFERENCE_PHOTOMETRY
+    global _WORKER_REFERENCE_NEIGHBORS
+    global _WORKER_OPTIONS
+
+    _WORKER_REFERENCE_DATA = read_fits_data(Path(reference_fits))
+    _WORKER_REFERENCE_STARS = reference_stars
+    _WORKER_OPTIONS = options
+    fallback = median_star_fwhm(reference_stars)
+    _WORKER_REFERENCE_PHOTOMETRY = measure_catalog_photometry(
+        _WORKER_REFERENCE_DATA,
+        reference_stars,
+        options=options,
+        fallback_fwhm=fallback,
+    )
+    _WORKER_REFERENCE_NEIGHBORS = nearest_neighbor_distances(reference_stars)
+
+
+def estimate_star_scale_worker(job: dict[str, object]) -> tuple[int, dict[str, object]]:
+    if (
+        _WORKER_REFERENCE_DATA is None
+        or _WORKER_REFERENCE_STARS is None
+        or _WORKER_REFERENCE_PHOTOMETRY is None
+        or _WORKER_REFERENCE_NEIGHBORS is None
+        or _WORKER_OPTIONS is None
+    ):
+        raise RuntimeError("star-scale worker was not initialized")
+
+    target_index = int(job["sequence_index"])
+    started = math.nan
+    try:
+        import time
+
+        started = time.perf_counter()
+        target_stars = job["target_stars"]
+        target_data = read_fits_data(Path(str(job["target_fits"])))
+        target_photometry = measure_catalog_photometry(
+            target_data,
+            target_stars,  # type: ignore[arg-type]
+            options=_WORKER_OPTIONS,
+        )
+        target_neighbors = nearest_neighbor_distances(target_stars)  # type: ignore[arg-type]
+        report = estimate_star_scale_from_data(
+            reference_data=_WORKER_REFERENCE_DATA,
+            target_data=target_data,
+            reference_stars=_WORKER_REFERENCE_STARS,
+            target_stars=target_stars,  # type: ignore[arg-type]
+            target_to_reference_h=np.asarray(job["target_to_reference_h"], dtype=np.float64),
+            options=_WORKER_OPTIONS,
+            reference_photometry=_WORKER_REFERENCE_PHOTOMETRY,
+            target_photometry=target_photometry,
+            reference_neighbor_distances=_WORKER_REFERENCE_NEIGHBORS,
+            target_neighbor_distances=target_neighbors,
+        )
+        report["worker_elapsed_seconds"] = time.perf_counter() - started
+        return target_index, report
+    except Exception as exc:
+        if math.isfinite(started):
+            import time
+
+            elapsed = time.perf_counter() - started
+        else:
+            elapsed = None
+        raise RuntimeError(f"star-scale worker failed for sequence index {target_index} after {elapsed}s: {exc}") from exc

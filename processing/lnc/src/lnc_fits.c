@@ -138,6 +138,7 @@ static void stamp_lnc_metadata(fitsfile *fptr, const LncFitsMetadata *metadata, 
   write_limited_string_key(fptr, "LNCVSCL", metadata->value_scale, "LNC input value scale", status);
   write_limited_string_key(fptr, "LNCBKG", metadata->background_estimator, "LNC background estimator", status);
   write_limited_string_key(fptr, "LNCPHOT", metadata->photometric_model, "LNC photometric model", status);
+  write_limited_string_key(fptr, "LNCGEOM", metadata->geometry, "LNC geometry model", status);
   write_limited_string_key(fptr, "LNCREF", basename_or_empty(metadata->reference_path), "LNC reference filename", status);
   write_limited_string_key(fptr, "LNCTARG", basename_or_empty(metadata->target_path), "LNC target filename", status);
   write_int_key_if_set(fptr, "LNCSEQ", metadata->sequence_index, "LNC sequence index", status);

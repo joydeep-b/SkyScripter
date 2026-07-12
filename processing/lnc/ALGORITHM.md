@@ -920,6 +920,157 @@ recomputes LNC; if a cache is reused manually, rebuild or repair it by copying
 headers from the matching source sequence frames only after verifying geometry
 and sequence index.
 
+## Plate-Solved Native-Background SSA-LNC
+
+`lnc_platesolved_ssa_pair.py` and `lnc_platesolved_ssa_pair` implement a
+separate pair path for different native image geometries. It must not be
+confused with `lnc_platesolved_pair.py`: that older full-reference path
+reprojects reference science pixels into target geometry before applying the
+registered LNC core. Native-background SSA-LNC does **not** resample either
+science image.
+
+Run one pair with:
+
+```bash
+python processing/lnc/scripts/lnc_platesolved_ssa_pair.py \
+  reference_order5_sip.fit target_order5_sip.fit corrected_target.fit \
+  --assume-solved --diag-dir corrected_target_lnc_diag \
+  --background-grid-arcmin 10 --background-window-arcmin 20
+```
+
+The WCS mapping is evaluated in FITS/NumPy array coordinates (`origin=0`):
+
+```text
+Phi(p_T) = Pix_R(Sky_T(p_T))
+```
+
+where `Sky_T` is target `all_pix2world` and `Pix_R` is reference
+`all_world2pix`. These `all_*` methods include SIP terms. If the celestial
+frames differ, sky coordinates are transformed before the inverse WCS call.
+Siril star-list coordinates are converted to array coordinates only for
+photometry/matching; the C mapping mesh is always array-coordinate `(x, y)`.
+
+The reference and target backgrounds are measured independently in their own
+native pixels. Let `B_R` and `B_T` be those smooth masked, trimmed-median
+background fields and let `g` be the one global target-to-reference scale
+estimated from mapped, one-to-one stellar aperture matches:
+
+```text
+B_R_to_T(p_T) = B_R(Phi(p_T))
+O_T(p_T)      = B_R_to_T(p_T) - g * B_T(p_T)
+C(p_T)        = g * T(p_T) + O_T(p_T)
+```
+
+Thus the only data crossing geometries are sparse WCS control coordinates and
+the evaluated smooth `B_R` field. `T` is neither geometrically transformed nor
+replaced with reference detail. A high-frequency feature in the saved target is
+therefore its original target feature multiplied by `g`, plus only a
+low-frequency additive field.
+
+### Angular background scale and mapping mesh
+
+Choose reference and target background spacing/window from common angular
+scales, then convert each separately:
+
+```text
+spacing_R_px = theta_spacing_arcsec / pixel_scale_R_arcsec_per_px
+spacing_T_px = theta_spacing_arcsec / pixel_scale_T_arcsec_per_px
+window_R_px  = theta_window_arcsec  / pixel_scale_R_arcsec_per_px
+window_T_px  = theta_window_arcsec  / pixel_scale_T_arcsec_per_px
+```
+
+The pair wrapper defaults to the common angular scales
+`--background-grid-arcmin 10` and `--background-window-arcmin 20`, then resolves
+positive native pixel values from each image's WCS scale. It reports the
+requested angular values, both WCS pixel scales, and the four resolved values in
+`wcs_mapping_report.json`, and passes those values to the C core. The explicit
+native options `--reference-grid-spacing`, `--reference-window-size`,
+`--target-grid-spacing`, and `--target-window-size` are retained only for
+per-image tuning; each overrides its corresponding angular setting. Do not
+copy a pixel size from one camera to the other when their plate scales differ.
+
+Python writes a target-to-reference control mesh with spacing
+`--map-spacing`. It evaluates each cell centre directly through `Phi`, compares
+that result to the bilinear control-point interpolation, halves the spacing
+until `--map-max-error` is met, and records RMS/max reference-pixel error in
+`wcs_mapping_report.json`. The wrapper fails instead of accepting a mesh with
+insufficient node overlap (`--map-min-overlap`), no valid checked cell, or an
+unmet interpolation tolerance.
+
+### Validity and diagnostics
+
+A native grid node is valid only when its circular window has at least
+`--min-samples` finite, unmasked pixels after trimming. The C core rejects a
+pair if either native background grid has less than
+`--min-valid-fraction` valid nodes. A target pixel is mapping-valid only when
+all four mesh controls are finite, the interpolated reference coordinate is
+inside the reference image, and both rendered backgrounds are finite. The core
+rejects the pair if mapped coverage is below `--min-mapped-fraction`; a thin
+invalid edge receives `g*T` rather than extrapolated reference background.
+
+Successful runs retain:
+
+- target-native `corrected_target.fit`, with target WCS/science metadata plus
+  `LNCPHOT=star-scale-additive`, `LNCGEOM=wcs-sip`, and `LNCGSCL`;
+- native reference/target masks and backgrounds;
+- target-geometry `reference_background_mapped.fits`,
+  `scaled_target_background.fits`, `offset_map.fits`, and
+  `mapping_validity.fits`, plus
+  `corrected_target_background_native.fits` re-estimated from the corrected
+  native image in the core's working value units;
+- `wcs_mapping_report.json`, `star_scale_report.json`,
+  `platesolved_ssa_core_report.json`, `platesolved_ssa_report.json`, and the
+  flux/background diagnostic plots.
+
+The core JSON has per-stage timings (FITS/mask reads, mapping load, each
+background estimate, rendering/correction, independent corrected-background
+estimate, and writes). The wrapper report additionally times WCS, Siril star
+detection, aperture scale, masks, output encoding, and diagnostics. This
+separates native-core time from orchestration and diagnostic overhead.
+
+Full-resolution background FITS fields remain the diagnostic record. For every
+available native/mapped/scaled/offset/corrected background FITS field, the
+wrapper invokes Siril 1.5's documented `autostretch -linked` command followed
+by `savejpg filename 100`, producing an adjacent high-quality JPEG. The
+`background_components.jpg` layout and the matrix's
+`background_components_montage.jpg` use only those Siril-rendered JPEG pixels;
+they do not apply a Matplotlib percentile stretch. Line-profile plots and
+numeric metrics still use deterministic strided float32 samples, so neither
+requires loading or concatenating full image planes. The wrapper report records
+the exact Siril command script, output path, status, and timing for every
+attempt; a failed Siril stretch is reported explicitly and is never replaced by
+a Python fallback.
+
+`offset_construction_closure_*` is only the numerical residual of the defining
+equation `B_R_to_T - (g B_T + O)` and must not be interpreted as correction
+quality. The empirical metric is `independent_corrected_background_*`: after
+the correction, C makes a new masked native trimmed-median grid from `C` and
+the wrapper compares it against `B_R_to_T` on overlap. Its support fraction and
+sampling stride are recorded with the metric.
+
+For the real-data regression matrix, use the test-only runner. It preflights
+the five validated order-five-SIP inputs and writes an explicit record for all
+eight ordered pairs; it does no expensive work until `--run` is supplied:
+
+```bash
+micromamba run -n base python processing/lnc/scripts/run_platesolved_ssa_test_matrix.py \
+  --root /scratch/joydeepb/astro_temp/markarians/platesolved_lnc_testing --run \
+  --background-grid-arcmin 10 --background-window-arcmin 20
+```
+
+For bounded parallel execution, set an explicit aggregate OpenMP budget, for
+example `--workers 2 --core-budget 32` (therefore 16 C-core threads per pair),
+or use `--threads` when it still satisfies `workers × threads <= core-budget`.
+The conservative default is one worker because simultaneous Siril processes can
+also contend for storage and CPU. Pair outputs are isolated and matrix rows are
+emitted in fixed input order.
+
+It writes pair outputs under `pairs/<reference>__to__<target>/`, plus
+`test_matrix.csv`, `test_matrix.json`, `test_summary.json`, and flux,
+background, and corrected-image montages at the supplied root. Failures and
+quality-gate rejections are retained in the aggregate files rather than being
+silently omitted.
+
 ## Assumptions
 
 1. The registration homography is accurate enough that paired samples represent
