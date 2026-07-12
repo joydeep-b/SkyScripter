@@ -45,7 +45,7 @@ from processing.multiuser_lnc_common import (
     parse_sequence_file,
     plan_all_groups,
     rebuild_all_users_index,
-    render_progress,
+    render_pipeline_status,
     render_siril_template,
     run_siril_script,
     short_path,
@@ -405,12 +405,12 @@ def log_run_progress(
     run_started: float,
     active_labels=(),
 ) -> None:
-    """Emit the single compact progress line as each group finishes."""
-    log_done(LOGGER, render_progress(completed, total, active_labels, run_started))
+    """Emit the single compact high-level status line as the pipeline advances."""
+    log_step(LOGGER, render_pipeline_status(completed, total, failures, active_labels, run_started))
 
 
 def print_lnc_configuration(args: argparse.Namespace) -> None:
-    LOGGER.info(
+    LOGGER.debug(
         "\n".join(
             [
                 "LNC configuration:",
@@ -1544,11 +1544,15 @@ def process_groups_with_global_lnc(
 
     def current_active_labels() -> list[str]:
         """Group labels prepared but not yet finalized (the 'running now' set)."""
-        return [
-            group_label(g.prepared)
-            for key, g in groups_by_key.items()
-            if key not in finalized_group_keys
-        ]
+        labels: list[str] = []
+        for key, g in groups_by_key.items():
+            if key in finalized_group_keys:
+                continue
+            try:
+                labels.append(group_label(g.prepared))
+            except AttributeError:
+                labels.append(" / ".join(str(part) for part in key))
+        return labels
 
     def finalize_ready_group(group: PreparedGlobalLncGroup, target_results: list[dict[str, Any]]) -> None:
         nonlocal failures
@@ -1618,6 +1622,7 @@ def process_groups_with_global_lnc(
                         f"{queued_targets} target LNC job(s) queued; {failures} failure(s)"
                     )
                     log_pipeline_status("after-prep")
+                    log_run_progress(finalized_count, total_groups, failures, run_started, current_active_labels())
                 else:
                     job = lnc_futures.pop(future)
                     try:
@@ -1641,11 +1646,7 @@ def process_groups_with_global_lnc(
                         group = groups_by_key[key]
                         finalize_ready_group(group, results)
                     if completed_targets == queued_targets or completed_targets % 25 == 0:
-                        log_step(
-                            LOGGER,
-                            f"LNC targets {completed_targets}/{queued_targets} done "
-                            f"({target_failures} failed)",
-                        )
+                        log_run_progress(finalized_count, total_groups, failures, run_started, current_active_labels())
                         log_pipeline_status("after-target")
     log_done(LOGGER, f"streaming global LNC pipeline in {format_eta(time.monotonic() - run_started)}")
     return group_summaries, failures

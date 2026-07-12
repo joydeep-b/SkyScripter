@@ -159,7 +159,16 @@ def default_lnc_workers(lnc_threads: int, cpu_count: int | None = None) -> int:
 
 def ensure_binary(binary: Path, *, rebuild: bool) -> Path:
     if rebuild or not binary.exists():
-        subprocess.run(["make", "-C", str(LNC_DIR)], check=True)
+        result = subprocess.run(["make", "-C", str(LNC_DIR)], capture_output=True, text=True)
+        if result.stdout:
+            LOGGER.debug("make stdout:\n%s", result.stdout.rstrip())
+        if result.stderr:
+            LOGGER.debug("make stderr:\n%s", result.stderr.rstrip())
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"make -C {LNC_DIR} failed with exit code {result.returncode}\n"
+                f"{result.stderr or result.stdout}"
+            )
     if not binary.exists():
         raise FileNotFoundError(f"LNC group binary was not built: {binary}")
     return binary
@@ -927,7 +936,7 @@ def run_group_sequence_lnc(
         env = os.environ.copy()
         env["LNC_WRITE_DIAGNOSTICS"] = "1" if diagnostics else "0"
         with timed_stage(stage_timings, "c_group_correction"):
-            subprocess.run(
+            correction = subprocess.run(
                 [
                     str(binary),
                     "--lnc-threads",
@@ -936,9 +945,19 @@ def run_group_sequence_lnc(
                     str(lnc_workers),
                     str(manifest_path),
                 ],
-                check=True,
+                capture_output=True,
+                text=True,
                 env=env,
             )
+            if correction.stdout:
+                LOGGER.debug("lnc_group_subs stdout:\n%s", correction.stdout.rstrip())
+            if correction.stderr:
+                LOGGER.debug("lnc_group_subs stderr:\n%s", correction.stderr.rstrip())
+            if correction.returncode != 0:
+                raise RuntimeError(
+                    f"lnc_group_subs failed with exit code {correction.returncode}\n"
+                    f"stdout:\n{correction.stdout[-4000:]}\nstderr:\n{correction.stderr[-4000:]}"
+                )
 
         with timed_stage(stage_timings, "header_validation"):
             header_validation = validate_lnc_science_headers(manifest)

@@ -63,8 +63,9 @@ _LEVEL_GLYPHS = {
 class ConsoleFormatter(logging.Formatter):
     """Compact stdout formatter: `HH:MM:SS <glyph> <message>`."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, verbose: bool = False) -> None:
         super().__init__(fmt="%(message)s", datefmt="%H:%M:%S")
+        self.verbose = verbose
 
     def format(self, record: logging.LogRecord) -> str:
         glyph = getattr(record, "glyph", None) or _LEVEL_GLYPHS.get(
@@ -72,9 +73,32 @@ class ConsoleFormatter(logging.Formatter):
         )
         timestamp = self.formatTime(record, self.datefmt)
         message = record.getMessage()
-        if record.exc_info:
+        if not self.verbose and record.levelno >= logging.WARNING:
+            # Keep the console line scannable; the full message + traceback still
+            # go to the run-log file via the file handler.
+            first_line = message.split("\n", 1)[0]
+            dropped = first_line != message or record.exc_info is not None
+            message = first_line + ("  (see run log for details)" if dropped else "")
+        elif record.exc_info:
             message = f"{message}\n{self.formatException(record.exc_info)}"
         return f"{timestamp} {glyph} {message}"
+
+
+class ConsoleFilter(logging.Filter):
+    """Keep stdout scannable: only milestones from the primary pipeline logger,
+    plus warnings/errors from any logger. Verbose mode passes everything."""
+
+    def __init__(self, primary: str, *, verbose: bool = False) -> None:
+        super().__init__()
+        self.primary = primary
+        self.verbose = verbose
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if self.verbose:
+            return True
+        if record.levelno >= logging.WARNING:
+            return True
+        return record.name == self.primary or record.name.startswith(self.primary + ".")
 
 
 def _file_formatter() -> logging.Formatter:
@@ -113,10 +137,14 @@ def configure_logging(
         console_level = logging.INFO
     else:
         console_level = logging.DEBUG
+    verbose = verbosity >= 1
 
     stdout_handler = logging.StreamHandler(sys.stdout)
-    stdout_handler.setFormatter(ConsoleFormatter())
+    stdout_handler.setFormatter(ConsoleFormatter(verbose=verbose))
     stdout_handler.setLevel(console_level)
+    stdout_handler.addFilter(
+        ConsoleFilter(logger_name or LOGGER.name, verbose=verbose)
+    )
 
     file_handler = logging.FileHandler(log_path, encoding="utf-8")
     file_handler.setFormatter(_file_formatter())
@@ -224,6 +252,26 @@ def render_progress(
         f"{completed}/{total} done · run: {format_active_set(active_labels)} · "
         f"{left} left · ETA {format_eta(eta)}"
     )
+
+
+def render_pipeline_status(
+    completed: int,
+    total: int,
+    failures: int,
+    active_labels,
+    started_monotonic: float,
+) -> str:
+    """One-line high-level status: groups done (+failures), running set, left, ETA."""
+    elapsed = time.monotonic() - started_monotonic
+    avg = elapsed / completed if completed else 0.0
+    left = max(0, total - completed)
+    eta = avg * left
+    return (
+        f"groups {completed}/{total} done ({failures} failed) · "
+        f"running: {format_active_set(active_labels)} · {left} left · ETA {format_eta(eta)}"
+    )
+
+
 FILTER_ORDER = {"L": 0, "R": 1, "G": 2, "B": 3, "H": 4, "S": 5, "O": 6}
 DEFAULT_SEQUENCE_NAME = "pp_light"
 # Siril's `convert` normalizes output frames to com.pref.ext (default ".fit"),
