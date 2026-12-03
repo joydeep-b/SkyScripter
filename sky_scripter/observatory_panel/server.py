@@ -17,6 +17,7 @@ import logging
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import urllib.parse
 import time
@@ -143,6 +144,10 @@ _cmd_lock = threading.Lock()
 _last_cmd: dict = {"time": None, "what": "", "ok": None, "detail": ""}
 _starfront_lock = threading.Lock()
 _starfront_cache: dict = {"checked_monotonic": 0.0, "status": None}
+_roof_history_path = os.path.join(
+    _REPO_ROOT, ".logs", f"observatory_panel-roof-{urllib.parse.quote(_STARFRONT_BUILDING, safe='')}.json"
+)
+_roof_history: dict | None = None
 
 
 def _utc_now_iso() -> str:
@@ -270,17 +275,80 @@ def _run_starfront_status() -> dict:
     return _normalize_starfront_status(payload, exit_code=proc.returncode, stderr=proc.stderr, last_check=last_check)
 
 
+def _load_roof_history() -> dict:
+    try:
+        with open(_roof_history_path, encoding="utf-8") as file:
+            history = json.load(file)
+        if isinstance(history, dict) and isinstance(history.get("changes"), list):
+            return history
+        logger.warning("Invalid roof history in %s", _roof_history_path)
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError):
+        logger.exception("Could not read roof history")
+    return {"safe": None, "changes": []}
+
+
+def _record_roof_status(status: dict) -> None:
+    global _roof_history
+    if _roof_history is None:
+        _roof_history = _load_roof_history()
+    roof = status["roof"]
+    previous = _roof_history.get("safe")
+    current = roof.get("safe")
+    valid = not roof["stale"] and roof.get("api_ok") is True and isinstance(current, bool)
+    if valid and current is not previous:
+        changes = _roof_history["changes"]
+        if isinstance(previous, bool):
+            timestamp = _utc_now_iso()
+            changes = [{"timestamp": timestamp, "from_safe": previous, "to_safe": current}, *changes[:1]]
+            logger.info(
+                "Starfront roof safety changed from %s to %s (observed %s)",
+                "safe" if previous else "unsafe", "safe" if current else "unsafe", timestamp,
+            )
+        _roof_history = {"safe": current, "changes": changes}
+        _save_roof_history()
+    roof["changes"] = _roof_history["changes"]
+
+
+def _save_roof_history() -> None:
+    directory = os.path.dirname(_roof_history_path)
+    temporary_path = None
+    try:
+        os.makedirs(directory, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as file:
+            temporary_path = file.name
+            json.dump(_roof_history, file)
+        os.replace(temporary_path, _roof_history_path)
+        temporary_path = None
+    except OSError:
+        logger.exception("Could not save roof history")
+    finally:
+        if temporary_path is not None:
+            try:
+                os.unlink(temporary_path)
+            except OSError:
+                logger.exception("Could not remove temporary roof history")
+
+
 def starfront_status() -> dict:
-    now = time.monotonic()
     with _starfront_lock:
+        now = time.monotonic()
         cached = _starfront_cache.get("status")
         checked = float(_starfront_cache.get("checked_monotonic") or 0.0)
         if cached is not None and now - checked < _STARFRONT_POLL_INTERVAL:
             return cached
         status = _run_starfront_status()
+        _record_roof_status(status)
         _starfront_cache["checked_monotonic"] = now
         _starfront_cache["status"] = status
         return status
+
+
+def _poll_starfront(stop: threading.Event) -> None:
+    while not stop.is_set():
+        starfront_status()
+        stop.wait(_STARFRONT_POLL_INTERVAL)
 
 
 def hms(value: str | None) -> str | None:
@@ -722,12 +790,16 @@ def main() -> None:
         logger.error("Failed to bind %s:%s: %s", host, _HTTP_PORT, e)
         raise SystemExit(1)
     _FITS_PREVIEW.start()
+    stop_starfront = threading.Event()
+    if _STARFRONT_BUILDING:
+        threading.Thread(target=_poll_starfront, args=(stop_starfront,), daemon=True).start()
     logger.info("Observatory panel http://%s:%s/ log file %s", host, _HTTP_PORT, _log_file)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        stop_starfront.set()
         _FITS_PREVIEW.stop()
         httpd.server_close()
 

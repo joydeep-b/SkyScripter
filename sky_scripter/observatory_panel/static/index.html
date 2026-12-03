@@ -116,6 +116,7 @@
         <h2>Starfront Status <span id="roof-badge" class="badge">—</span></h2>
         <div class="row"><span class="label">Roof safety</span><span class="value" id="roof-safe">—</span></div>
         <div class="row"><span class="label">Report time</span><span class="value" id="roof-time">—</span></div>
+        <div class="row"><span class="label">Recent roof changes</span><span class="value" id="roof-changes">No changes recorded</span></div>
         <div class="row"><span class="label">Ambient temp</span><span class="value" id="weather-temp">—</span></div>
         <div class="row"><span class="label">Dew point</span><span class="value" id="weather-dew-point">—</span></div>
         <div class="row"><span class="label">Humidity</span><span class="value" id="weather-humidity">—</span></div>
@@ -336,6 +337,13 @@
     setBadge(rb, roofStateLabel(roofState, stale), roofBadgeClass(roofState, stale));
     $('roof-safe').textContent = roofSafeLabel(roof.safe);
     $('roof-time').textContent = fmtTime(roof.timestamp || starfront.last_check);
+    const roofChanges = (roof.changes || []).slice(0, 2).map(change => {
+      const event = document.createElement('div');
+      event.textContent = roofSafeLabel(change.from_safe) + ' → ' +
+        roofSafeLabel(change.to_safe) + ' · ' + fmtTime(change.timestamp);
+      return event;
+    });
+    $('roof-changes').replaceChildren(...(roofChanges.length ? roofChanges : ['No changes recorded']));
     const conditions = weather.conditions || {};
     $('weather-temp').textContent = fmtCondition(conditions.temperature, 1);
     $('weather-dew-point').textContent = fmtCondition(conditions.dew_point, 1);

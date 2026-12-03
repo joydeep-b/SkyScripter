@@ -55,6 +55,8 @@ INDI mount/camera/focuser **roles** are configured under `devices` in repo-root 
 
 Starfront roof/weather status is read by polling `scripts/starfront-status.sh` from the panel process. The script requires `curl`, `jq`, and `date` on `PATH`, emits JSON even for unsafe or partial-failure states, and may exit nonzero when the roof is unsafe or telemetry is unavailable. The panel caches the latest result for `STARFRONT_POLL_INTERVAL` seconds and keeps stale data visible if a later refresh fails.
 
+The panel polls while running, including when the page is closed. The first valid roof safety reading establishes a baseline. Each Safe ↔ Unsafe change between valid readings is logged at the time the panel observes it. Stale or unavailable readings are skipped. The latest two changes are saved per building under `.logs/` and displayed newest first in the browser’s local time.
+
 ## FITS preview pane
 
 The panel runs a background FITS preview worker inside the same `observatory-panel.service` process. It performs one startup scan to find the newest existing capture, then uses Linux file events from `inotifywait` to queue new files without repeatedly walking large capture trees. A slow reconciliation scan catches missed events and new nested target/filter directories.
